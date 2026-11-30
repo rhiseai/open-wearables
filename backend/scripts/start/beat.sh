@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e -x
+set -e
 
 scripts/start/install_extensions.sh
 
