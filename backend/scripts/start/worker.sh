@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e -x
+set -e
 trap 'exit 143' TERM INT
 
 scripts/start/install_extensions.sh
