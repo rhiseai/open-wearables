@@ -1980,8 +1980,8 @@ class TestDataTimelineEndpoint:
 
 class TestFallbackTimezone:
     """What is read from sleeps, workouts and raw samples falls on the user's day when a timezone is passed
-    (RHISE-8097). Day totals are counted when a sample is written, on the day of its own offset: a sample needs
-    one to land on the user's day (RHISE-8334)."""
+    (RHISE-8097). Day totals are counted on the day of a sample's own offset, else of the user's stored timezone
+    (RHISE-8595), never of the timezone a read passes."""
 
     @staticmethod
     def _get(client: TestClient, path: str, user_id: object, params: dict[str, str]) -> dict:
@@ -2039,6 +2039,27 @@ class TestFallbackTimezone:
 
         assert days["2026-11-16"]["active_minutes"] == 2
         assert days["2026-11-17"]["active_minutes"] == 1
+
+    def test_the_stored_timezone_places_raw_reads_unless_the_read_names_one(
+        self, client: TestClient, db: Session
+    ) -> None:
+        user, _ = self._new_york_steps()
+        user.timezone = "America/New_York"
+        db.flush()
+        params = {"start_date": "2026-11-16", "end_date": "2026-11-17"}
+
+        stored = {d["date"]: d for d in self._get(client, "activity", user.id, params)["data"]}
+        named = {d["date"]: d for d in self._get(client, "activity", user.id, params | {"timezone": "UTC"})["data"]}
+
+        assert [(day, d["steps"], d["active_minutes"]) for day, d in sorted(stored.items())] == [
+            ("2026-11-16", 4300, 2),
+            ("2026-11-17", 200, 1),
+        ]
+        # The day totals keep the stored timezone; the minutes read from raw samples follow the named one.
+        assert [(day, d["active_minutes"]) for day, d in sorted(named.items())] == [
+            ("2026-11-16", 1),
+            ("2026-11-17", 2),
+        ]
 
     def test_a_row_keeps_its_own_zone_offset(self, client: TestClient, db: Session) -> None:
         user = UserFactory()

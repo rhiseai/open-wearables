@@ -10,7 +10,13 @@ from app.config import settings
 from app.database import DbSession
 from app.models import DataSource, SeriesAggregate
 from app.repositories.aggregate_repository import AggregateRepository
-from app.repositories.local_day import OFFSET_REACH, sample_day_sql, utc_midnight
+from app.repositories.local_day import (
+    OFFSET_REACH,
+    offset_at_sql,
+    sample_day_sql,
+    user_timezone_sql,
+    utc_midnight,
+)
 from app.repositories.repositories import SourceRanking
 from app.schemas.enums import (
     ComputedBy,
@@ -86,6 +92,10 @@ _SOURCES_WITH_SAMPLES = text(f"""
     ) probe
 """)
 
+# Every source merged is the user's: the user's timezone is read once (an InitPlan), not per sample.
+_TIMEZONE = user_timezone_sql(":user_id")
+_DAY = sample_day_sql("x", _TIMEZONE)
+
 # Each sample counts for the share of its window the union of better-ranked windows (widened by :tolerance, as two
 # apps reading one sensor start their windows seconds apart) leaves uncovered; only days two sources fed come back.
 _MERGE = text(f"""
@@ -98,10 +108,11 @@ _MERGE = text(f"""
             AND {_mergeable("s")}
         GROUP BY 1, 2
     )
-    SELECT x.series_type_definition_id AS type_id, {sample_day_sql("x")} AS day,
+    SELECT x.series_type_definition_id AS type_id, {_DAY} AS day,
         sum(x.value * (1 - least(coalesce(c.covered, 0), w.seconds) / w.seconds)) AS sum,
         count(*) FILTER (WHERE coalesce(c.covered, 0) < w.seconds) AS count,
-        (array_agg(coalesce(x.zone_offset, '+00:00') ORDER BY x.recorded_at))[1] AS zone_offset
+        coalesce((array_agg(x.zone_offset ORDER BY x.recorded_at))[1],
+            {offset_at_sql("min(x.recorded_at)", _TIMEZONE)}) AS zone_offset
     FROM series_sample x
     JOIN src ON src.id = x.data_source_id
     CROSS JOIN LATERAL (SELECT {_length("x")}::numeric AS seconds) w
@@ -128,7 +139,7 @@ _MERGE = text(f"""
         ) AS part
     ) c ON true
     WHERE x.data_source_id = ANY(CAST(:source_ids AS uuid[])) AND x.series_type_definition_id = ANY(:type_ids)
-        AND x.recorded_at >= :lo AND x.recorded_at < :hi AND {_mergeable("x")} AND {sample_day_sql("x")} = ANY(:days)
+        AND x.recorded_at >= :lo AND x.recorded_at < :hi AND {_mergeable("x")} AND {_DAY} = ANY(:days)
     GROUP BY 1, 2
     HAVING count(DISTINCT x.data_source_id) > 1
 """)
@@ -243,6 +254,7 @@ class SeriesReconcileRepository:
             _MERGE,
             {
                 **params,
+                "user_id": user_id,
                 "source_ids": [s.id for s in ordered],
                 "positions": list(range(len(ordered))),
                 "tolerance": settings.reconcile_edge_tolerance_seconds,

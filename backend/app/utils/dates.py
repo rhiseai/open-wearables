@@ -56,13 +56,31 @@ def _iana_timezone(name: str | None) -> str | None:
     return name
 
 
+# The user's stored timezone, set on the user (POST /users, PATCH /users/{user_id}).
+UserTimezone = Annotated[
+    str | None,
+    Field(
+        None,
+        description=(
+            "IANA time zone of the user, e.g. `Asia/Dubai`. Rows that carry no UTC offset of their own "
+            "(most Apple Health samples) are placed on their local day in this zone, at the offset it had "
+            "at that moment; without it they fall on their UTC day. Rows with their own offset keep it. "
+            "A `timezone` query parameter of a read takes precedence for that read."
+        ),
+        examples=["Asia/Dubai"],
+        max_length=64,
+    ),
+    AfterValidator(_iana_timezone),
+]
+
 FallbackTimezoneQueryParam = Annotated[
     str | None,
     Query(
         description=(
             "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset "
             "of their own (most Apple Health samples) are placed on their local day in this zone; "
-            "without it they fall on their UTC day. Rows with their own offset keep it."
+            "without it, in the user's stored `timezone`, else on their UTC day. Rows with their own "
+            "offset keep it."
         ),
         examples=["America/New_York"],
         max_length=64,
@@ -216,9 +234,19 @@ def iso_to_timezone(offset: str) -> timezone:
     return timezone(sign * timedelta(hours=int(hours), minutes=int(minutes)))
 
 
-def local_date(dt: datetime, zone_offset: str | None) -> date:
-    """The calendar day of an instant at its offset, as SQL readers compute it; no offset is UTC."""
-    return dt.astimezone(iso_to_timezone(zone_offset or "+00:00")).date()
+def local_datetime(dt: datetime, zone_offset: str | None, fallback_timezone: str | None = None) -> datetime:
+    """An instant on the local clock, by the rule app.repositories.local_day applies in SQL: the row's own offset,
+    else ``fallback_timezone`` (the user's IANA timezone) at that instant, else UTC. A naive ``dt`` is UTC."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if zone_offset is not None:
+        return dt.astimezone(iso_to_timezone(zone_offset))
+    return dt.astimezone(ZoneInfo(fallback_timezone) if fallback_timezone else timezone.utc)
+
+
+def local_date(dt: datetime, zone_offset: str | None, fallback_timezone: str | None = None) -> date:
+    """The calendar day of an instant, by the rule of ``local_datetime``."""
+    return local_datetime(dt, zone_offset, fallback_timezone).date()
 
 
 def offset_of(dt: datetime) -> str | None:

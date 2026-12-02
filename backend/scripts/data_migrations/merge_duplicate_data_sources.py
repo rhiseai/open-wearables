@@ -38,6 +38,7 @@ from sqlalchemy.sql.elements import TextClause
 from app.constants.devices_map.device_types import DEVICE_MODEL_PLACEHOLDERS
 from app.database import engine
 from app.integrations.rollup_queue import requeue_dirty_days
+from app.repositories.local_day import sample_day_sql, source_timezone_sql
 from app.services.data_migration_service import data_migration_service
 from app.utils.structured_logging import get_logger
 
@@ -83,8 +84,8 @@ _TARGET = text("""
 
 _RENAME = text("UPDATE data_source SET device_model = :model, source = :source WHERE id = :src")
 # Local days a source holds samples on: once moved, the target's own rows for them are stale
-_SAMPLE_DAYS = text("""
-    SELECT DISTINCT ((recorded_at AT TIME ZONE 'UTC') + coalesce(zone_offset, '+00:00')::interval)::date AS day
+_SAMPLE_DAYS = text(f"""
+    SELECT DISTINCT {sample_day_sql("series_sample", source_timezone_sql(":src"))} AS day
     FROM series_sample WHERE data_source_id = :src
 """)
 

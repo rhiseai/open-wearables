@@ -36,6 +36,7 @@ from app.repositories import (
 from app.repositories.data_point_series_repository import WorkoutWindow
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.event_record_repository import local_days
+from app.repositories.local_day import stored_timezone
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     EventCategory,
@@ -93,7 +94,7 @@ from app.services.sleep_nap_marking import SleepBlock, flags_own_naps, nap_ids
 from app.services.sleep_reconciliation import merge_sleep_parts
 from app.utils.context import current_sync_payload
 from app.utils.conversion import as_dict_list, as_float, as_int, as_model, minutes_to_seconds
-from app.utils.dates import local_date
+from app.utils.dates import local_date, local_datetime
 from app.utils.pagination import encode_cursor
 from app.utils.structured_logging import get_logger
 
@@ -285,25 +286,14 @@ class EventRecordService(
 
         return result
 
-    @staticmethod
-    def _to_local(dt: datetime, zone_offset: str | None) -> datetime:
-        """Shift a datetime into the session's local zone (mirrors SQL logic in fill task)."""
-        dt = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-        if zone_offset is None:
-            # PostgreSQL renders timestamptz values in the connection's timezone.
-            # A missing wearable offset means UTC, not the database/session timezone.
-            return dt.astimezone(timezone.utc)
-        sign = 1 if zone_offset[0] == "+" else -1
-        hours, minutes = int(zone_offset[1:3]), int(zone_offset[4:6])
-        return dt.astimezone(timezone(timedelta(hours=sign * hours, minutes=sign * minutes)))
-
-    @classmethod
-    def _local_sleep_date(cls, start_datetime: datetime, zone_offset: str | None) -> date:
-        """Return the local calendar date of a sleep session start."""
-        return cls._to_local(start_datetime, zone_offset).date()
-
     def _mark_naps(
-        self, db_session: DbSession, data_source_id: UUID, wake_dates: set[date], *, keep_source_naps: bool
+        self,
+        db_session: DbSession,
+        data_source_id: UUID,
+        wake_dates: set[date],
+        *,
+        keep_source_naps: bool,
+        fallback_timezone: str | None,
     ) -> set[UUID]:
         """Re-mark which of one source's sessions on each wake date are naps (RHISE-7780).
 
@@ -331,7 +321,7 @@ class EventRecordService(
                 (record, detail)
                 for record in records
                 if (detail := record.sleep_detail) is not None
-                and self._to_local(record.end_datetime, record.zone_offset).date() == wake_date
+                and local_date(record.end_datetime, record.zone_offset, fallback_timezone) == wake_date
                 and not (keep_source_naps and detail.is_nap)
             ]
             day_naps = nap_ids(
@@ -391,9 +381,16 @@ class EventRecordService(
         wake_dates: set[date],
         *,
         keep_source_naps: bool,
+        fallback_timezone: str | None,
     ) -> EventRecordDetailCreate:
         """Mark the source's naps on the written dates; the returned detail carries the survivor's flag."""
-        naps = self._mark_naps(db_session, survivor.data_source_id, wake_dates, keep_source_naps=keep_source_naps)
+        naps = self._mark_naps(
+            db_session,
+            survivor.data_source_id,
+            wake_dates,
+            keep_source_naps=keep_source_naps,
+            fallback_timezone=fallback_timezone,
+        )
         is_nap = survivor.id in naps or (keep_source_naps and bool(detail.is_nap))
         return detail.model_copy(update={"is_nap": is_nap})
 
@@ -402,6 +399,8 @@ class EventRecordService(
         db_session: DbSession,
         user_id: UUID,
         sleep_dates: set[date],
+        *,
+        fallback_timezone: str | None,
     ) -> None:
         """Delete existing internal sleep scores for each date and recompute them immediately.
 
@@ -424,7 +423,7 @@ class EventRecordService(
         window_end = datetime.combine(max(sleep_dates), time.min, tzinfo=timezone.utc) + timedelta(days=2)
 
         scorable = [
-            (record, self._to_local(record.end_datetime, record.zone_offset))
+            (record, local_datetime(record.end_datetime, record.zone_offset, fallback_timezone))
             for record, details in self.crud.get_sleep_records_with_details(
                 db_session, user_id, window_start, window_end
             )
@@ -436,7 +435,7 @@ class EventRecordService(
         stale_dates = sleep_dates | {
             local_end.date()
             for record, local_end in scorable
-            if self._local_sleep_date(record.start_datetime, record.zone_offset) in sleep_dates
+            if local_date(record.start_datetime, record.zone_offset, fallback_timezone) in sleep_dates
         }
 
         # Rebuild every session scored on a cleared date, not just the caller's — an
@@ -465,13 +464,20 @@ class EventRecordService(
         source that ends on it.
         """
         record_id, data_source_id = record.id, record.data_source_id
-        wake_date = local_date(record.end_datetime, record.zone_offset)
+        fallback_timezone = stored_timezone(db_session, user_id)
+        wake_date = local_date(record.end_datetime, record.zone_offset, fallback_timezone)
         try:
             with db_session.begin_nested():
                 self.lock_sleep_user(db_session, user_id)
                 keep_source_naps = self._source_flags_own_naps(db_session, data_source_id)
-                self._mark_naps(db_session, data_source_id, {wake_date}, keep_source_naps=keep_source_naps)
-                self._recompute_sleep_scores(db_session, user_id, {wake_date})
+                self._mark_naps(
+                    db_session,
+                    data_source_id,
+                    {wake_date},
+                    keep_source_naps=keep_source_naps,
+                    fallback_timezone=fallback_timezone,
+                )
+                self._recompute_sleep_scores(db_session, user_id, {wake_date}, fallback_timezone=fallback_timezone)
         except SQLAlchemyError as e:
             logger.error(
                 "Nap marking failed after sleep write", exc_info=e, record_id=str(record_id), user_id=str(user_id)
@@ -720,6 +726,7 @@ class EventRecordService(
     ) -> tuple[EventRecord, str | None, EventRecordDetailCreate]:
         data_source_id = self.crud.resolve_sleep_data_source(db_session, record)
         record = record.model_copy(update={"data_source_id": data_source_id})
+        fallback_timezone = stored_timezone(db_session, user_id)
         authoritative = record.provider != ProviderName.APPLE and record.external_id is not None
         own_nap_flag = self._source_flags_own_naps(db_session, data_source_id)
         candidates = self.crud.find_sleep_merge_candidates(
@@ -742,7 +749,7 @@ class EventRecordService(
         ]
         survivor = min(own or candidates, key=lambda candidate: (candidate.start_datetime, candidate.id), default=None)
         old_dates = {
-            self._to_local(boundary, candidate.zone_offset).date()
+            local_date(boundary, candidate.zone_offset, fallback_timezone)
             for candidate in candidates
             for boundary in (candidate.start_datetime, candidate.end_datetime)
         }
@@ -768,12 +775,17 @@ class EventRecordService(
                 raise ValueError("Sleep window is occupied by another event category")
             final_detail = final_detail.model_copy(update={"record_id": survivor.id})
             self.event_record_detail_repo.create_and_flush(db_session, final_detail, detail_type=EventCategory.SLEEP)
-            dates = {self._to_local(boundary, record.zone_offset).date() for boundary in (start, end)}
+            dates = {local_date(boundary, record.zone_offset, fallback_timezone) for boundary in (start, end)}
             db_session.expire(survivor, ["sleep_detail"])
             final_detail = self._with_marked_naps(
-                db_session, survivor, final_detail, dates, keep_source_naps=own_nap_flag
+                db_session,
+                survivor,
+                final_detail,
+                dates,
+                keep_source_naps=own_nap_flag,
+                fallback_timezone=fallback_timezone,
             )
-            self._recompute_sleep_scores(db_session, user_id, dates)
+            self._recompute_sleep_scores(db_session, user_id, dates, fallback_timezone=fallback_timezone)
             return survivor, "created", final_detail
 
         final_detail = final_detail.model_copy(update={"record_id": survivor.id})
@@ -823,11 +835,16 @@ class EventRecordService(
         self.event_record_detail_repo.delete_by_record_id(db_session, survivor.id, EventCategory.SLEEP)
         self.event_record_detail_repo.create_and_flush(db_session, final_detail, detail_type=EventCategory.SLEEP)
         db_session.expire(survivor, ["sleep_detail"])
-        old_dates.update(self._to_local(boundary, zone_offset).date() for boundary in (start, end))
+        old_dates.update(local_date(boundary, zone_offset, fallback_timezone) for boundary in (start, end))
         final_detail = self._with_marked_naps(
-            db_session, survivor, final_detail, old_dates, keep_source_naps=own_nap_flag
+            db_session,
+            survivor,
+            final_detail,
+            old_dates,
+            keep_source_naps=own_nap_flag,
+            fallback_timezone=fallback_timezone,
         )
-        self._recompute_sleep_scores(db_session, user_id, old_dates)
+        self._recompute_sleep_scores(db_session, user_id, old_dates, fallback_timezone=fallback_timezone)
         if not duplicates and (start, end, zone_offset, final_detail) == stored:
             # A source with a nap flag of its own sends a nap the rule made as main sleep, and the rule has
             # made it a nap again: the session's values are stored as they were, so nothing is announced.
@@ -1545,7 +1562,9 @@ class EventRecordService(
         if not data_source or data_source.user_id != user_id:
             return False
         # Read before the delete: the day is rescored, and without the night a nap of that day may be its main sleep
-        source_id, wake_date = record.data_source_id, local_date(record.end_datetime, record.zone_offset)
+        fallback_timezone = stored_timezone(db_session, user_id)
+        source_id = record.data_source_id
+        wake_date = local_date(record.end_datetime, record.zone_offset, fallback_timezone)
         self.crud.delete_flush(db_session, record)
         data_type_coverage_repository.refresh_events(
             db_session, [(data_source.user_id, data_source.provider, record.category)]
@@ -1554,8 +1573,10 @@ class EventRecordService(
             if not flags_own_naps(data_source.provider):
                 # Its nap flags are all the rule's (sleep_nap_marking): the day is marked again both ways. A source
                 # with a flag of its own keeps its flags as they are, as upstream does.
-                self._mark_naps(db_session, source_id, {wake_date}, keep_source_naps=False)
-            self._recompute_sleep_scores(db_session, user_id, {wake_date})
+                self._mark_naps(
+                    db_session, source_id, {wake_date}, keep_source_naps=False, fallback_timezone=fallback_timezone
+                )
+            self._recompute_sleep_scores(db_session, user_id, {wake_date}, fallback_timezone=fallback_timezone)
         db_session.commit()
         return True
 

@@ -4,14 +4,20 @@ from datetime import date, datetime, timedelta, timezone
 from typing import NamedTuple
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Subquery, func, literal_column, text
+from sqlalchemy import ColumnElement, Date, Subquery, cast, func, text
 
 from app.database import DbSession
 from app.models import DataPointSeriesArchive, DataSource, SeriesSample
 from app.models.archival_setting import ArchivalSetting
 from app.models.series_type_definition import SeriesTypeDefinition
 from app.repositories.aggregate_backfill_repository import SKIPPED_SOURCE
-from app.repositories.local_day import OFFSET_REACH, every_series_type_sql, sample_day_sql, utc_midnight
+from app.repositories.local_day import (
+    OFFSET_REACH,
+    every_series_type_sql,
+    local_wall_clock,
+    source_timezone,
+    utc_midnight,
+)
 from app.repositories.repositories import timeline_key_column, utc_bucket_start
 from app.schemas.enums import (
     ProviderName,
@@ -206,7 +212,10 @@ class DataPointSeriesArchiveRepository:
 
     def delete_days(self, db: DbSession, source_id: UUID, days: list[date]) -> int:
         """Delete the source's samples of these consecutive local days, whole; returns the rows deleted."""
-        local_day = literal_column(sample_day_sql())
+        # The source's user's timezone is read once per statement, not per sample.
+        local_day = cast(
+            local_wall_clock(SeriesSample.recorded_at, SeriesSample.zone_offset, source_timezone(source_id)), Date
+        )
         return (
             db.query(SeriesSample)
             .filter(

@@ -743,9 +743,9 @@ class SummariesService:
         """One row per day in [start, end) from the day aggregates, best source per date; with ``per_provider``
         one row per day and provider.
 
-        The day rows are counted when a sample is written, on the day of its own offset (UTC without one), so
-        ``fallback_timezone`` moves only what is read from workouts and raw samples: workout-only days and the
-        per-provider merged sums. A sample needs its own offset to land on the user's day (RHISE-8334).
+        The day rows are counted when a sample is written, on the day of its own offset, else of the user's stored
+        timezone, else UTC (app.repositories.local_day). ``fallback_timezone`` (else the stored timezone) places
+        only what is read from workouts and raw samples: workout-only days and the per-provider merged sums.
         """
         results = daily_activity(db_session, user_id, start, end, days_from_samples(db_session))
         if source_selection == SummarySourceSelection.PER_PROVIDER:

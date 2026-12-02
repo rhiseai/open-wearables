@@ -54,11 +54,17 @@ from app.models.series_type_definition import SeriesTypeDefinition
 from app.repositories.aggregate_repository import AggregateRepository
 from app.repositories.data_source_repository import DATA_SOURCE_FIELDS, DataSourceIdentity, DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
-from app.repositories.local_day import OFFSET_REACH
+from app.repositories.local_day import (
+    OFFSET_REACH,
+    dirty_local_days,
+    local_wall_clock,
+    reading_timezone,
+    stored_timezone,
+    user_timezone,
+)
 from app.repositories.repositories import (
     CrudRepository,
     SourceRanking,
-    local_wall_clock,
     source_filter_conditions,
     timeline_key_column,
     utc_bucket_start,
@@ -392,7 +398,7 @@ class DataPointSeriesRepository(
             db_session.commit()
             return creation
         db_session.add(creation)
-        mark_dirty_days(db_session, [(data_source.id, local_date(creator.recorded_at, creator.zone_offset))])
+        mark_dirty_days(db_session, dirty_local_days(data_source.id, creator.recorded_at, creator.zone_offset))
         return self.try_commit(db_session, creation)
 
     def bulk_create(self, db_session: DbSession, creators: list[TimeSeriesSampleCreate]) -> WriteCounts:
@@ -430,7 +436,11 @@ class DataPointSeriesRepository(
         self._mirror_aggregates(db_session, creators, identity_to_source_id)
         mark_dirty_days(
             db_session,
-            {(row.data_source_id, local_date(row.recorded_at, row.zone_offset)) for row in sample_rows},
+            {
+                day
+                for row in sample_rows
+                for day in dirty_local_days(row.data_source_id, row.recorded_at, row.zone_offset)
+            },
         )
 
         # 3. Widen what we hold per type, under the same provider the sources resolved to
@@ -952,11 +962,11 @@ class DataPointSeriesRepository(
                 available.extend([at < end + OFFSET_REACH, (end - timedelta(microseconds=1)).date() >= LOCAL_DAY])
             probe = (SeriesAggregate.data_source_id, SeriesAggregate.series_type_definition_id, at, available)
         else:
-            probe = self._sample_probe(start, end, intraday_only=params.resolution is not Resolution.RAW)
+            probe = self._sample_probe(start, end, user_id, intraday_only=params.resolution is not Resolution.RAW)
         # Each (series, source) pair with the probe that found it: a tie is broken by counting with that probe.
         found = dict.fromkeys(self._populated(db_session, pairs, *probe), probe)
         if params.resolution in PERIOD_RESOLUTIONS and sample_sources:
-            sample_probe = self._sample_probe(start, end, intraday_only=True, local_days=True)
+            sample_probe = self._sample_probe(start, end, user_id, intraday_only=True, local_days=True)
             unfound = [pair for pair in pairs if pair[1] in sample_sources and pair not in found]
             found |= dict.fromkeys(self._populated(db_session, unfound, *sample_probe), sample_probe)
 
@@ -994,13 +1004,18 @@ class DataPointSeriesRepository(
         return winners
 
     def _sample_probe(
-        self, start: datetime | None, end: datetime | None, intraday_only: bool, local_days: bool = False
+        self,
+        start: datetime | None,
+        end: datetime | None,
+        user_id: UUID,
+        intraday_only: bool,
+        local_days: bool = False,
     ) -> tuple:
         """The source, series and instant columns of samples, and the conditions a sample in the window meets;
         with ``local_days``, a sample of the window's local days, as day reads count them."""
         at = self.model.recorded_at
         reach = OFFSET_REACH if local_days else timedelta(0)
-        day = cast(func.timezone("UTC", at) + cast(func.coalesce(self.model.zone_offset, "+00:00"), Interval), Date)
+        day = cast(local_wall_clock(at, self.model.zone_offset, user_timezone(user_id)), Date)
         available = [at >= start - reach] if start is not None else []
         if end is not None:
             available.append(at < end + reach)
@@ -1401,7 +1416,9 @@ class DataPointSeriesRepository(
             return {}
 
         series_type_ids = tuple(get_series_type_id(series_type) for series_type in series_types)
-        local_timestamp = local_wall_clock(self.model.recorded_at, self.model.zone_offset, fallback_timezone)
+        local_timestamp = local_wall_clock(
+            self.model.recorded_at, self.model.zone_offset, reading_timezone(user_id, fallback_timezone)
+        )
         local_date = cast(local_timestamp, Date)
         local_hour = func.date_trunc(literal_column("'hour'"), local_timestamp)
 
@@ -1500,7 +1517,12 @@ class DataPointSeriesRepository(
         """
         steps_id = get_series_type_id(SeriesType.steps)
 
-        local_date = cast(local_wall_clock(self.model.recorded_at, self.model.zone_offset, fallback_timezone), Date)
+        local_date = cast(
+            local_wall_clock(
+                self.model.recorded_at, self.model.zone_offset, reading_timezone(user_id, fallback_timezone)
+            ),
+            Date,
+        )
 
         # Create minute bucket expression using literal 'minute' text
         minute_trunc = func.date_trunc(literal_column("'minute'"), self.model.recorded_at)
@@ -1604,7 +1626,12 @@ class DataPointSeriesRepository(
         """
         hr_id = get_series_type_id(SeriesType.heart_rate)
 
-        local_date = cast(local_wall_clock(self.model.recorded_at, self.model.zone_offset, fallback_timezone), Date)
+        local_date = cast(
+            local_wall_clock(
+                self.model.recorded_at, self.model.zone_offset, reading_timezone(user_id, fallback_timezone)
+            ),
+            Date,
+        )
 
         # Create minute bucket expression
         minute_trunc = func.date_trunc(literal_column("'minute'"), self.model.recorded_at)
@@ -1841,12 +1868,13 @@ class DataPointSeriesRepository(
         by_type: dict[int, list] = {}
         for row in rows:
             by_type.setdefault(row.series_type_definition_id, []).append(row)
+        fallback_timezone = stored_timezone(db_session, user_id) if rows else None
         latest_values: dict[SeriesType, LatestValue] = {}
         for type_id, readings in by_type.items():
             newest_reading = max(readings, key=lambda r: r.recorded_at)
-            day = local_date(newest_reading.recorded_at, newest_reading.zone_offset)
+            day = local_date(newest_reading.recorded_at, newest_reading.zone_offset, fallback_timezone)
             best = min(
-                (r for r in readings if local_date(r.recorded_at, r.zone_offset) == day),
+                (r for r in readings if local_date(r.recorded_at, r.zone_offset, fallback_timezone) == day),
                 key=lambda r: (*ranking.rank(r.provider, r.device_type), -r.recorded_at.timestamp()),
             )
             latest_values[get_series_type_from_id(type_id)] = LatestValue(

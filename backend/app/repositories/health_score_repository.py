@@ -9,7 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.database import DbSession
 from app.models import DataSource, EventRecord, HealthScore, SleepDetails
 from app.repositories.data_point_series_repository import WriteCounts
-from app.repositories.local_day import OFFSET_REACH, utc_midnight
+from app.repositories.local_day import OFFSET_REACH, stored_timezone, utc_midnight
 from app.repositories.repositories import CrudRepository, SourceRanking
 from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName
 from app.schemas.model_crud.activities import HealthScoreCreate, HealthScoreQueryParams, HealthScoreUpdate
@@ -310,10 +310,11 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
             .order_by(HealthScore.recorded_at, HealthScore.id)
             .all()
         )
+        fallback_timezone = stored_timezone(db_session, user_id) if rows else None
 
         return [
             {
-                "recovery_date": local_date(row.recorded_at, row.zone_offset),
+                "recovery_date": local_date(row.recorded_at, row.zone_offset, fallback_timezone),
                 "provider": data_source.provider if data_source else row.provider,
                 "source": data_source.source if data_source else None,
                 "device_model": data_source.device_model if data_source else None,
@@ -326,7 +327,7 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
                 "spo2_percentage": typing_cast(dict, row.components or {}).get("spo2_percentage", {}).get("value"),
             }
             for row, data_source in rows
-            if first_day <= local_date(row.recorded_at, row.zone_offset) <= last_day
+            if first_day <= local_date(row.recorded_at, row.zone_offset, fallback_timezone) <= last_day
         ]
 
     def get_latest_per_category(

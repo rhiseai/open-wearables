@@ -99,6 +99,6 @@ def test_sleep_merge_skips_score_recompute_when_disabled(db: Session) -> None:
         patch.object(settings, "ow_scores_enabled", False),
         patch("app.services.event_record_service.sleep_score_service", autospec=True) as mock_scores,
     ):
-        event_record_service._recompute_sleep_scores(db, uuid4(), {date(2026, 9, 1)})
+        event_record_service._recompute_sleep_scores(db, uuid4(), {date(2026, 9, 1)}, fallback_timezone=None)
 
     mock_scores.build_internal_sleep_scores.assert_not_called()

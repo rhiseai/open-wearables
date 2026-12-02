@@ -142,6 +142,7 @@ class TestGetUser:
             "last_name": "Doe",
             "email": "user@example.com",
             "external_user_id": None,
+            "timezone": None,
             "last_synced_at": None,
             "last_synced_provider": None,
             "has_active_connection": False,
@@ -260,6 +261,7 @@ class TestCreateUser:
             "last_name": "Johnson",
             "email": "newuser@example.com",
             "external_user_id": "ext123",
+            "timezone": None,
             "last_synced_at": None,
             "last_synced_provider": None,
             "has_active_connection": False,
@@ -293,6 +295,7 @@ class TestCreateUser:
             "last_name": None,
             "email": None,
             "external_user_id": None,
+            "timezone": None,
             "last_synced_at": None,
             "last_synced_provider": None,
             "has_active_connection": False,
@@ -935,3 +938,52 @@ class TestGetUserDetailProjection:
         response = client.get(f"{api_v1_prefix}/users/{user.id}", headers=headers)
 
         assert response.json()["has_womens_health_data"] is False
+
+
+class TestUserTimezone:
+    """The user's IANA timezone, which places rows sent without an offset on the user's day."""
+
+    def test_create_accepts_and_returns_a_timezone(self, client: TestClient, db: Session, api_v1_prefix: str) -> None:
+        headers = api_key_headers(ApiKeyFactory().plain_key)
+
+        response = client.post(f"{api_v1_prefix}/users", json={"timezone": "Asia/Dubai"}, headers=headers)
+
+        assert response.status_code == 201, response.text
+        assert response.json()["timezone"] == "Asia/Dubai"
+        assert db.get(User, response.json()["id"]).timezone == "Asia/Dubai"
+
+    def test_update_sets_the_timezone_and_get_returns_it(
+        self, client: TestClient, db: Session, api_v1_prefix: str
+    ) -> None:
+        user = UserFactory()
+        headers = api_key_headers(ApiKeyFactory().plain_key)
+
+        response = client.patch(
+            f"{api_v1_prefix}/users/{user.id}", json={"timezone": "America/New_York"}, headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["timezone"] == "America/New_York"
+        fetched = client.get(f"{api_v1_prefix}/users/{user.id}", headers=headers)
+        assert fetched.json()["timezone"] == "America/New_York"
+
+    @pytest.mark.parametrize("timezone_name", ["Mars/Olympus_Mons", "+04:00", "x" * 65])
+    def test_create_rejects_an_unknown_timezone(
+        self, client: TestClient, db: Session, api_v1_prefix: str, timezone_name: str
+    ) -> None:
+        headers = api_key_headers(ApiKeyFactory().plain_key)
+
+        response = client.post(f"{api_v1_prefix}/users", json={"timezone": timezone_name}, headers=headers)
+
+        assert response.status_code == 422
+        assert db.query(User).count() == 0
+
+    def test_update_rejects_an_unknown_timezone(self, client: TestClient, db: Session, api_v1_prefix: str) -> None:
+        user = UserFactory(timezone="Asia/Dubai")
+        headers = api_key_headers(ApiKeyFactory().plain_key)
+
+        response = client.patch(f"{api_v1_prefix}/users/{user.id}", json={"timezone": "Asia/Atlantis"}, headers=headers)
+
+        assert response.status_code == 422
+        db.refresh(user)
+        assert user.timezone == "Asia/Dubai"
