@@ -21,6 +21,7 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     # Built concurrently so writes aren't blocked, then promoted to the constraint
     with op.get_context().autocommit_block():
+        _allow_a_concurrent_index_build()
         # A failed earlier build leaves an invalid index behind; drop it so a retry rebuilds it
         op.drop_index(
             "uq_health_score_user_provider_source_category_time",
@@ -41,6 +42,14 @@ def upgrade() -> None:
         "ALTER TABLE health_score ADD CONSTRAINT uq_health_score_user_provider_source_category_time "
         "UNIQUE USING INDEX uq_health_score_user_provider_source_category_time"
     )
+
+
+def _allow_a_concurrent_index_build() -> None:
+    # A concurrent build scans health_score twice and waits for every transaction that can
+    # see it. Production holds 1.6M rows behind a 30 s role statement timeout, which
+    # cancelled a concurrent index step in the release of 2026-11-19 (RHISE-7842), so this
+    # session waits up to 15 minutes instead.
+    op.execute("SET statement_timeout = '15min'")
 
 
 def downgrade() -> None:
