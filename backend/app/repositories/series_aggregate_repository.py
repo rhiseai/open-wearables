@@ -15,7 +15,13 @@ from app.integrations import rollup_queue
 from app.models import DataSource, SeriesAggregate
 from app.models.archival_setting import ArchivalSetting
 from app.models.series_type_definition import SeriesTypeDefinition
-from app.repositories.local_day import OFFSET_REACH, sample_day_sql, utc_midnight
+from app.repositories.local_day import (
+    OFFSET_REACH,
+    offset_at_sql,
+    sample_day_sql,
+    source_timezone_sql,
+    utc_midnight,
+)
 from app.repositories.repositories import (
     SourceRanking,
     source_filter_conditions,
@@ -62,11 +68,17 @@ _EDGE_ROWS = {
     for latest in (False, True)
 }
 
+# The pair's user's timezone: read once per pair (an InitPlan of the lateral), not per sample.
+_PAIR_TIMEZONE = source_timezone_sql("c.source_id")
+_PAIR_DAY = sample_day_sql("s", _PAIR_TIMEZONE)
+# The offset the rollup would store: a sample's own, else the user's timezone's at the day's first sample.
+_PAIR_ZONE_OFFSET = f"coalesce(min(s.zone_offset), {offset_at_sql('min(s.recorded_at)', _PAIR_TIMEZONE)})"
+
 _SAMPLES_OF_PAIR = f"""
     FROM series_sample s
     WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
         AND s.recorded_at >= :lo AND s.recorded_at < :hi AND s.is_daily_total IS NOT TRUE
-        AND {sample_day_sql("s")} BETWEEN :first_day AND :last_day
+        AND {_PAIR_DAY} BETWEEN :first_day AND :last_day
 """
 
 # Per (series, data source) pair, its days counted from the samples as the rollup would count them: one index
@@ -75,9 +87,9 @@ _SAMPLE_DAYS = text(f"""
     SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id, d.*
     FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
     CROSS JOIN LATERAL (
-        SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
+        SELECT {_PAIR_DAY} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
             max(s.value) AS max, count(*) AS count, (array_agg(s.value ORDER BY s.recorded_at DESC))[1] AS last,
-            min(s.zone_offset) AS zone_offset
+            {_PAIR_ZONE_OFFSET} AS zone_offset
         {_SAMPLES_OF_PAIR}
         GROUP BY 1
     ) d
@@ -88,10 +100,10 @@ _SAMPLE_DAYS_OF = text(f"""
     SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id, d.*
     FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
     CROSS JOIN LATERAL (
-        SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
+        SELECT {_PAIR_DAY} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
             max(s.value) AS max, count(*) AS count, (array_agg(s.value ORDER BY s.recorded_at DESC))[1] AS last,
-            min(s.zone_offset) AS zone_offset
-        {_SAMPLES_OF_PAIR} AND {sample_day_sql("s")} = ANY(:days)
+            {_PAIR_ZONE_OFFSET} AS zone_offset
+        {_SAMPLES_OF_PAIR} AND {_PAIR_DAY} = ANY(:days)
         GROUP BY 1
     ) d
 """)
@@ -102,7 +114,7 @@ _SAMPLE_EDGES = {
         SELECT edge.day
         FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
         CROSS JOIN LATERAL (
-            SELECT {sample_day_sql("s")} AS day
+            SELECT {_PAIR_DAY} AS day
             {_SAMPLES_OF_PAIR}
             ORDER BY s.recorded_at {"DESC" if latest else "ASC"} LIMIT 1
         ) edge

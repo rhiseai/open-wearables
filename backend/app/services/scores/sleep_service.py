@@ -18,9 +18,11 @@ from app.algorithms.sleep import SleepScoreResult, awakenings, calculate_overall
 from app.database import DbSession
 from app.models import EventRecord, SleepDetails
 from app.repositories.event_record_repository import EventRecordRepository
+from app.repositories.local_day import stored_timezone
 from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName
 from app.schemas.model_crud.activities import EventRecordQueryParams, HealthScoreCreate, ScoreComponent
 from app.schemas.model_crud.activities.sleep import SleepStage
+from app.utils.dates import local_datetime
 from app.utils.exceptions import ResourceNotFoundError
 from app.utils.structured_logging import get_logger
 
@@ -37,23 +39,6 @@ class SleepScoreService:
 
     def __init__(self):
         self.event_record_repo = EventRecordRepository(EventRecord)
-
-    @staticmethod
-    def _apply_zone_offset(dt: datetime, zone_offset: str | None) -> datetime:
-        """Return dt converted to local time using the stored zone_offset string.
-
-        Falls back to the original value when zone_offset is unavailable so that
-        providers that omit it continue to work unchanged.
-        """
-        if zone_offset is None:
-            return dt
-        sign = 1 if zone_offset[0] == "+" else -1
-        hours, minutes = int(zone_offset[1:3]), int(zone_offset[4:6])
-        offset = timedelta(hours=sign * hours, minutes=sign * minutes)
-        tz = timezone(offset)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(tz)
 
     def _parse_wearable_stages_for_interruptions(
         self,
@@ -126,6 +111,8 @@ class SleepScoreService:
         scoring.
         """
         day_start = datetime(sleep_date.year, sleep_date.month, sleep_date.day)
+        # Sessions sent without an offset are placed in the user's timezone, once per call.
+        fallback_timezone = stored_timezone(db_session, user_id)
 
         # Fetch sessions that started on sleep_date (broader window, post-filter below).
         records, _ = self.event_record_repo.get_records_with_filters(
@@ -144,7 +131,7 @@ class SleepScoreService:
         sessions = [
             (record, detail)
             for record, _ in records
-            if self._apply_zone_offset(record.start_datetime, record.zone_offset).date() == sleep_date
+            if local_datetime(record.start_datetime, record.zone_offset, fallback_timezone).date() == sleep_date
             and (detail := record.sleep_detail) is not None
             and not detail.is_nap
         ]
@@ -183,7 +170,7 @@ class SleepScoreService:
         historical_bedtimes: list[datetime] = []
         for r, _ in hist_records:
             if r.sleep_detail and not r.sleep_detail.is_nap:
-                local_start = self._apply_zone_offset(r.start_datetime, r.zone_offset)
+                local_start = local_datetime(r.start_datetime, r.zone_offset, fallback_timezone)
                 night = local_start.date()
                 if night not in seen_nights:
                     seen_nights.add(night)
@@ -200,7 +187,7 @@ class SleepScoreService:
             deep_minutes=float(detail.sleep_deep_minutes or 0),
             rem_minutes=float(detail.sleep_rem_minutes or 0),
             awake_minutes=float(detail.sleep_awake_minutes or 0),
-            session_start=self._apply_zone_offset(record.start_datetime, record.zone_offset),
+            session_start=local_datetime(record.start_datetime, record.zone_offset, fallback_timezone),
             historical_bedtimes=historical_bedtimes,
             sleep_stages=sleep_stages,
         )
@@ -269,6 +256,8 @@ class SleepScoreService:
             return {}
 
         target_ids = {r_id for r_id, _ in record_wakes}
+        # Sessions sent without an offset are placed in the user's timezone, once per call.
+        fallback_timezone = stored_timezone(db_session, user_id)
         wake_by_id = {r_id: wake_d for r_id, wake_d in record_wakes}
 
         earliest_wake = min(wake_d for _, wake_d in record_wakes)
@@ -301,7 +290,7 @@ class SleepScoreService:
 
         for record, _ in all_records:
             if (detail := record.sleep_detail) is not None and not detail.is_nap:
-                local_start = self._apply_zone_offset(record.start_datetime, record.zone_offset)
+                local_start = local_datetime(record.start_datetime, record.zone_offset, fallback_timezone)
                 all_sessions_asc.append((local_start.date(), record, detail))
                 if record.id in target_ids:
                     target_by_id[record.id] = (record, detail)
@@ -312,7 +301,7 @@ class SleepScoreService:
         skipped: list[tuple[UUID, str, str]] = []  # (record_id, record_id_str, reason)
 
         for r_id, (record, detail) in target_by_id.items():
-            local_start = self._apply_zone_offset(record.start_datetime, record.zone_offset)
+            local_start = local_datetime(record.start_datetime, record.zone_offset, fallback_timezone)
             target_night = local_start.date()
 
             # Historical bedtimes: non-nap sessions before this one within the
@@ -329,7 +318,7 @@ class SleepScoreService:
                 if night not in seen_nights:
                     seen_nights.add(night)
                     historical_bedtimes.append(
-                        self._apply_zone_offset(hist_record.start_datetime, hist_record.zone_offset)
+                        local_datetime(hist_record.start_datetime, hist_record.zone_offset, fallback_timezone)
                     )
                 if len(historical_bedtimes) >= sleep_config.rolling_window_nights:
                     break
@@ -380,6 +369,8 @@ class SleepScoreService:
 
         earliest = min(dates)
         latest = max(dates)
+        # Sessions sent without an offset are placed in the user's timezone, once per call.
+        fallback_timezone = stored_timezone(db_session, user_id)
 
         # Extend the window on each side to accommodate UTC timezone offsets and
         # the fact that sleep sessions end in the early morning hours of the next
@@ -409,7 +400,7 @@ class SleepScoreService:
         sessions_by_date: dict[date, tuple[EventRecord, SleepDetails]] = {}
         for record, _ in all_records:
             if (detail := record.sleep_detail) is not None and not detail.is_nap:
-                local_start = self._apply_zone_offset(record.start_datetime, record.zone_offset)
+                local_start = local_datetime(record.start_datetime, record.zone_offset, fallback_timezone)
                 night = local_start.date()
                 existing = sessions_by_date.get(night)
                 if existing is None or (detail.sleep_total_duration_minutes or 0) > (
@@ -433,7 +424,9 @@ class SleepScoreService:
             history_cutoff = sleep_date - timedelta(days=sleep_config.rolling_window_nights + 1)
             prior_nights = all_nights_asc[max(0, i - sleep_config.rolling_window_nights) : i]
             historical_bedtimes = [
-                self._apply_zone_offset(sessions_by_date[n][0].start_datetime, sessions_by_date[n][0].zone_offset)
+                local_datetime(
+                    sessions_by_date[n][0].start_datetime, sessions_by_date[n][0].zone_offset, fallback_timezone
+                )
                 for n in reversed(prior_nights)
                 if n >= history_cutoff
             ]
@@ -448,7 +441,7 @@ class SleepScoreService:
                     deep_minutes=float(detail.sleep_deep_minutes or 0),
                     rem_minutes=float(detail.sleep_rem_minutes or 0),
                     awake_minutes=float(detail.sleep_awake_minutes or 0),
-                    session_start=self._apply_zone_offset(record.start_datetime, record.zone_offset),
+                    session_start=local_datetime(record.start_datetime, record.zone_offset, fallback_timezone),
                     historical_bedtimes=historical_bedtimes,
                     sleep_stages=sleep_stages,
                 )

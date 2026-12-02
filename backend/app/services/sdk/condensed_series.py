@@ -17,11 +17,12 @@ from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days
 from app.models import SeriesSample
 from app.repositories.data_point_series_repository import Coverage, DataPointSeriesRepository, StoredWindow
+from app.repositories.local_day import dirty_local_days
 from app.schemas.enums import AggregationMethod, SeriesType, get_series_type_from_id, get_series_type_id
 from app.schemas.enums.aggregation_method import get_aggregation_method
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.services.timeseries_service import timeseries_service
-from app.utils.dates import as_utc, local_date
+from app.utils.dates import as_utc
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -158,7 +159,7 @@ def repair_source(
     by_type: Counter[tuple[str, Repair]] = Counter()
     restored: list[tuple[UUID, Decimal]] = []
     deleted: list[UUID] = []
-    days: set[date] = set()
+    days: set[tuple[UUID, date]] = set()
     type_ids = {get_series_type_id(series_type) for series_type in CONDENSED_TYPES}
     rows = _series.windowed_in_apple_workouts(db_session, source_id, user_id, type_ids, before)
     for start in range(0, len(rows), _REPAIR_CHUNK):
@@ -187,9 +188,9 @@ def repair_source(
                 restored.append((row.id, value))
             else:
                 deleted.append(row.id)
-            days.add(local_date(row.recorded_at, row.zone_offset))
+            days.update(dirty_local_days(source_id, row.recorded_at, row.zone_offset))
     if days and not dry_run:
         _series.restore_replaced(db_session, restored)
         _series.delete_ids(db_session, deleted)
-        mark_dirty_days(db_session, [(source_id, day) for day in days])
+        mark_dirty_days(db_session, days)
     return by_type

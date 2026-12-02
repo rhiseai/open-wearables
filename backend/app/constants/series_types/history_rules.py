@@ -16,7 +16,7 @@ from app.schemas.model_crud.activities import StatColumn
 class DayAnchor(StrEnum):
     """How a day value's recorded_at maps onto its calendar day."""
 
-    # recorded_at is the local midnight and zone_offset its offset (or NULL for UTC).
+    # recorded_at is the local midnight and zone_offset its offset (or NULL: the user's timezone, else UTC).
     LOCAL = "local"
     # recorded_at is 00:00 UTC of the provider's date.
     UTC_DATE = "utc_date"

@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ProviderName
+from app.utils.dates import UserTimezone
 
 # Allowlist for user sort columns - keep in sync with Literal type below
 USER_SORT_COLUMNS: frozenset[str] = frozenset(
@@ -118,6 +119,7 @@ class UserRead(BaseModel):
     last_name: str | None = None
     email: EmailStr | None = None
     external_user_id: str | None = Field(None, description=_EXTERNAL_USER_ID_DEPRECATION, deprecated=True)
+    timezone: str | None = Field(None, description="IANA time zone of the user, e.g. `Asia/Dubai`")
     last_synced_at: datetime | None = None
     last_synced_provider: str | None = Field(
         None, description="Provider that synced most recently, or null if none of them ever synced"
@@ -144,6 +146,7 @@ class UserCreate(BaseModel):
     last_name: str | None = Field(None, max_length=100)
     email: EmailStr | None = None
     external_user_id: str | None = Field(None, description=_EXTERNAL_USER_ID_DEPRECATION, deprecated=True)
+    timezone: UserTimezone = None
 
 
 class UserCreateInternal(UserCreate):
@@ -157,6 +160,7 @@ class UserUpdate(BaseModel):
     last_name: str | None = Field(None, max_length=100)
     email: EmailStr | None = None
     external_user_id: str | None = Field(None, description=_EXTERNAL_USER_ID_DEPRECATION, deprecated=True)
+    timezone: UserTimezone = None
 
 
 class UserUpdateInternal(UserUpdate):

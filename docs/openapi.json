@@ -1594,13 +1594,13 @@
                   "type": "null"
                 }
               ],
-              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it.",
+              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it.",
               "examples": [
                 "America/New_York"
               ],
               "title": "Timezone"
             },
-            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it."
+            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it."
           },
           {
             "name": "X-Open-Wearables-API-Key",
@@ -1733,13 +1733,13 @@
                   "type": "null"
                 }
               ],
-              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it.",
+              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it.",
               "examples": [
                 "America/New_York"
               ],
               "title": "Timezone"
             },
-            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it."
+            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it."
           },
           {
             "name": "X-Open-Wearables-API-Key",
@@ -1909,13 +1909,13 @@
                   "type": "null"
                 }
               ],
-              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it.",
+              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it.",
               "examples": [
                 "America/New_York"
               ],
               "title": "Timezone"
             },
-            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it."
+            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it."
           },
           {
             "name": "X-Open-Wearables-API-Key",
@@ -3653,13 +3653,13 @@
                   "type": "null"
                 }
               ],
-              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it.",
+              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it.",
               "examples": [
                 "America/New_York"
               ],
               "title": "Timezone"
             },
-            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it."
+            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it."
           },
           {
             "name": "X-Open-Wearables-API-Key",
@@ -3911,13 +3911,13 @@
                   "type": "null"
                 }
               ],
-              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it.",
+              "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it.",
               "examples": [
                 "America/New_York"
               ],
               "title": "Timezone"
             },
-            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it they fall on their UTC day. Rows with their own offset keep it."
+            "description": "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone; without it, in the user's stored `timezone`, else on their UTC day. Rows with their own offset keep it."
           },
           {
             "name": "X-Open-Wearables-API-Key",
@@ -22909,6 +22909,22 @@
             "title": "External User Id",
             "description": "Deprecated: no data-fetching endpoint (timeseries, workouts, sleep, summaries, health-scores, etc.) accepts external_user_id - they all require the Open Wearables UUID. This field was added early in the project but never wired into those endpoints, so it only works as a filter on GET /users. Store the UUID returned by POST /users in your own system instead.",
             "deprecated": true
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone",
+            "description": "IANA time zone of the user, e.g. `Asia/Dubai`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone, at the offset it had at that moment; without it they fall on their UTC day. Rows with their own offset keep it. A `timezone` query parameter of a read takes precedence for that read.",
+            "examples": [
+              "Asia/Dubai"
+            ]
           }
         },
         "type": "object",
@@ -23054,6 +23070,18 @@
             "title": "External User Id",
             "description": "Deprecated: no data-fetching endpoint (timeseries, workouts, sleep, summaries, health-scores, etc.) accepts external_user_id - they all require the Open Wearables UUID. This field was added early in the project but never wired into those endpoints, so it only works as a filter on GET /users. Store the UUID returned by POST /users in your own system instead.",
             "deprecated": true
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone",
+            "description": "IANA time zone of the user, e.g. `Asia/Dubai`"
           },
           "last_synced_at": {
             "anyOf": [
@@ -23237,6 +23265,18 @@
             "description": "Deprecated: no data-fetching endpoint (timeseries, workouts, sleep, summaries, health-scores, etc.) accepts external_user_id - they all require the Open Wearables UUID. This field was added early in the project but never wired into those endpoints, so it only works as a filter on GET /users. Store the UUID returned by POST /users in your own system instead.",
             "deprecated": true
           },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone",
+            "description": "IANA time zone of the user, e.g. `Asia/Dubai`"
+          },
           "last_synced_at": {
             "anyOf": [
               {
@@ -23340,6 +23380,22 @@
             "title": "External User Id",
             "description": "Deprecated: no data-fetching endpoint (timeseries, workouts, sleep, summaries, health-scores, etc.) accepts external_user_id - they all require the Open Wearables UUID. This field was added early in the project but never wired into those endpoints, so it only works as a filter on GET /users. Store the UUID returned by POST /users in your own system instead.",
             "deprecated": true
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone",
+            "description": "IANA time zone of the user, e.g. `Asia/Dubai`. Rows that carry no UTC offset of their own (most Apple Health samples) are placed on their local day in this zone, at the offset it had at that moment; without it they fall on their UTC day. Rows with their own offset keep it. A `timezone` query parameter of a read takes precedence for that read.",
+            "examples": [
+              "Asia/Dubai"
+            ]
           }
         },
         "type": "object",

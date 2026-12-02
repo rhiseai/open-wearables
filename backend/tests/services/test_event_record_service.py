@@ -841,7 +841,7 @@ class TestCreateOrMergeSleep:
         with patch.object(event_record_service, "_recompute_sleep_scores", wraps=rescore) as rescored:
             assert event_record_service.delete_event_record(db, data_source.user_id, nap.id, EventCategory.SLEEP)
 
-        rescored.assert_called_once_with(db, data_source.user_id, {date(2026, 3, 21)})
+        rescored.assert_called_once_with(db, data_source.user_id, {date(2026, 3, 21)}, fallback_timezone=None)
         db.expire_all()
         assert db.get(SleepDetails, first.id).is_nap is False
         assert db.get(SleepDetails, second.id).is_nap is False
@@ -1822,7 +1822,7 @@ class TestRecomputeSleepScores:
         )
         db.commit()
 
-        event_record_service._recompute_sleep_scores(db, user.id, {date(2026, 3, 21)})
+        event_record_service._recompute_sleep_scores(db, user.id, {date(2026, 3, 21)}, fallback_timezone=None)
         db.commit()
 
         scored = {s.event_record_id for s in self._internal_sleep_scores(db, user.id)}
@@ -1841,7 +1841,7 @@ class TestRecomputeSleepScores:
         db.commit()
 
         for _ in range(2):
-            event_record_service._recompute_sleep_scores(db, user.id, {date(2026, 3, 21)})
+            event_record_service._recompute_sleep_scores(db, user.id, {date(2026, 3, 21)}, fallback_timezone=None)
             db.commit()
 
         assert len(self._internal_sleep_scores(db, user.id)) == 1

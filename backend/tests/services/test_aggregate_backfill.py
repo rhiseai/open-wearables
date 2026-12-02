@@ -48,6 +48,7 @@ from tests.factories import (
     DataSourceFactory,
     EventRecordFactory,
     SeriesTypeDefinitionFactory,
+    UserFactory,
     provider_day,
 )
 
@@ -487,6 +488,23 @@ class TestHistoryValues:
         aggregate_backfill_service.run(db, budget_seconds=60)
 
         assert _days(db) == [("heart_rate_variability_rmssd", date(2025, 6, 2), "+02:00", None, Decimal("84"))]
+
+    @pytest.mark.parametrize(
+        ("user_timezone", "day", "offset"),
+        [("Asia/Dubai", date(2025, 6, 2), "+04:00"), (None, date(2025, 6, 1), "+00:00")],
+    )
+    def test_a_day_value_without_an_offset_is_on_the_users_day(
+        self, db: Session, user_timezone: str | None, day: date, offset: str
+    ) -> None:
+        """The rule the rollup uses: no offset of its own, the user's timezone at that instant, else UTC."""
+        source = DataSourceFactory(provider=ProviderName.GARMIN, user=UserFactory(timezone=user_timezone))
+        # 2025-06-02 00:00 in Dubai
+        _sample(db, source, SeriesType.resting_heart_rate, datetime(2025, 6, 1, 20, tzinfo=timezone.utc), "52")
+
+        aggregate_backfill_service.run(db, budget_seconds=60)
+
+        assert _days(db) == [("resting_heart_rate", day, offset, None, Decimal("52"))]
+        assert db.query(SeriesSampleBackup).one().zone_offset is None
 
     def test_suunto_days_recover_the_offset_they_lost(self, db: Session) -> None:
         source = DataSourceFactory(provider=ProviderName.SUUNTO)

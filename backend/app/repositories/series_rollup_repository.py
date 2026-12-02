@@ -7,7 +7,15 @@ from sqlalchemy import Row, text
 from app.database import DbSession
 from app.models import EventRecordAggregate, SeriesAggregate
 from app.repositories.aggregate_repository import AggregateRepository
-from app.repositories.local_day import OFFSET_REACH, every_series_type_sql, sample_day_sql, utc_midnight
+from app.repositories.local_day import (
+    OFFSET_REACH,
+    every_series_type_sql,
+    local_day_sql,
+    offset_at_sql,
+    sample_day_sql,
+    source_timezone_sql,
+    utc_midnight,
+)
 from app.schemas.enums import (
     AGGREGATION_METHOD_BY_TYPE,
     AggregationMethod,
@@ -25,7 +33,9 @@ _MAX_RUN = timedelta(days=31)
 
 _STATS = """sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min, max(s.value) AS max,
     (array_agg(s.value ORDER BY s.recorded_at DESC))[1] AS last, count(*) AS count"""
-_SAMPLE_DAY = sample_day_sql("s")
+# One source per statement: its user's timezone is read once (an InitPlan), not per sample.
+_TIMEZONE = source_timezone_sql(":source_id")
+_SAMPLE_DAY = sample_day_sql("s", _TIMEZONE)
 
 # A month of days: the last value and the first offset are read back by their instants through the unique index,
 # as ordering every day's rows inside the aggregate (array_agg ... ORDER BY) sorts the whole range on disk.
@@ -42,8 +52,8 @@ _DAY_STATS = text(f"""
     )
     SELECT g.*,
         coalesce((SELECT f.zone_offset FROM series_sample f WHERE f.data_source_id = :source_id
-            AND f.series_type_definition_id = g.series_type_definition_id AND f.recorded_at = g.first_at), '+00:00')
-            AS zone_offset,
+            AND f.series_type_definition_id = g.series_type_definition_id AND f.recorded_at = g.first_at),
+            {offset_at_sql("g.first_at", _TIMEZONE)}) AS zone_offset,
         (SELECT l.value FROM series_sample l WHERE l.data_source_id = :source_id
             AND l.series_type_definition_id = g.series_type_definition_id AND l.recorded_at = g.last_at) AS last
     FROM g
@@ -59,9 +69,9 @@ _DELETE_DAYS = text("""
 """)
 
 # Locked before their rows are touched: a session deleted meanwhile would otherwise deadlock with the rollup.
-_SESSIONS = text("""
+_SESSIONS = text(f"""
     SELECT id,
-        coalesce(((start_datetime AT TIME ZONE 'UTC') + coalesce(zone_offset, '+00:00')::interval)::date
+        coalesce({local_day_sql("event_record", _TIMEZONE, "start_datetime")}
             < CAST(:frozen_before AS date), false) AS frozen
     FROM event_record
     WHERE data_source_id = :source_id AND category = ANY(:categories)

@@ -7,7 +7,14 @@ from sqlalchemy import TextClause, text
 from app.constants.series_types.history_rules import HISTORY_RULES, DayAnchor, HistoryRule, SessionMatch
 from app.constants.series_types.workout_detail_stats import WORKOUT_DETAIL_STATS
 from app.database import DbSession
-from app.repositories.local_day import utc_midnight
+from app.repositories.local_day import (
+    local_clock_sql,
+    local_day_sql,
+    offset_text_sql,
+    source_timezone_sql,
+    utc_midnight,
+    zone_offset_sql,
+)
 from app.schemas.enums import ProviderName, SeriesType, get_series_type_id
 from app.schemas.enums.aggregation_method import get_aggregation_method
 from app.schemas.model_crud.activities.data_point_series import LOCAL_MIDNIGHT_TO_DAY
@@ -218,24 +225,24 @@ class AggregateBackfillRepository:
         return written
 
 
+# One source per statement: its user's timezone is read once, not per sample.
+_TIMEZONE = source_timezone_sql(":source")
 _DAYS = {
-    DayAnchor.LOCAL: "((s.recorded_at AT TIME ZONE 'UTC') + coalesce(s.zone_offset, '+00:00')::interval)::date",
+    DayAnchor.LOCAL: local_day_sql("s", _TIMEZONE),
     DayAnchor.UTC_DATE: "(s.recorded_at AT TIME ZONE 'UTC')::date",
     # The date CalendarPeriod.of_local_midnight gives a live day value of the same shape.
     DayAnchor.LOCAL_MIDNIGHT_NO_OFFSET: f"""((s.recorded_at AT TIME ZONE 'UTC')
         + interval '{LOCAL_MIDNIGHT_TO_DAY // timedelta(hours=1)} hours')::date""",
-    DayAnchor.NIGHT_STARTED_AT: """((s.recorded_at AT TIME ZONE 'UTC') + coalesce(s.zone_offset, '+00:00')::interval
-        + interval '12 hours')::date""",
+    DayAnchor.NIGHT_STARTED_AT: f"({local_clock_sql('s', _TIMEZONE)} + interval '12 hours')::date",
 }
 _ZONES = {
-    DayAnchor.LOCAL: "coalesce(s.zone_offset, '+00:00')",
+    DayAnchor.LOCAL: zone_offset_sql("s", _TIMEZONE),
     DayAnchor.UTC_DATE: "'+00:00'",
-    DayAnchor.NIGHT_STARTED_AT: "coalesce(s.zone_offset, '+00:00')",
+    DayAnchor.NIGHT_STARTED_AT: zone_offset_sql("s", _TIMEZONE),
     # The offset that puts recorded_at at midnight of its day.
-    DayAnchor.LOCAL_MIDNIGHT_NO_OFFSET: f"""(SELECT CASE WHEN o < interval '0' THEN '-' || to_char(-o, 'HH24:MI')
-        ELSE '+' || to_char(o, 'HH24:MI') END
-        FROM (SELECT {_DAYS[DayAnchor.LOCAL_MIDNIGHT_NO_OFFSET]}::timestamp
-            - (s.recorded_at AT TIME ZONE 'UTC') AS o) z)""",
+    DayAnchor.LOCAL_MIDNIGHT_NO_OFFSET: offset_text_sql(
+        f"({_DAYS[DayAnchor.LOCAL_MIDNIGHT_NO_OFFSET]}::timestamp - (s.recorded_at AT TIME ZONE 'UTC'))"
+    ),
 }
 _RECORDS = {
     SessionMatch.SLEEP_CONTAINING: """SELECT e.id FROM event_record e

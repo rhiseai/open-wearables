@@ -9,7 +9,6 @@ from sqlalchemy import (
     ColumnElement,
     Date,
     Integer,
-    Interval,
     String,
     and_,
     asc,
@@ -45,11 +44,16 @@ from app.models import (
 from app.repositories.data_source_repository import DATA_SOURCE_FIELDS, DataSourceIdentity, DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.health_score_repository import HealthScoreRepository
-from app.repositories.local_day import utc_midnight
+from app.repositories.local_day import (
+    dirty_local_days,
+    local_wall_clock,
+    reading_timezone,
+    user_timezone,
+    utc_midnight,
+)
 from app.repositories.repositories import (
     CrudRepository,
     SourceRanking,
-    local_wall_clock,
     source_filter_conditions,
     utc_bucket_start,
 )
@@ -70,7 +74,6 @@ from app.schemas.model_crud.activities import (
     StatColumn,
 )
 from app.schemas.sync_status import DataTypeKind
-from app.utils.dates import local_date
 from app.utils.pagination import decode_cursor
 
 
@@ -540,8 +543,7 @@ class EventRecordRepository(
         if not wake_dates:
             return []
         wake_date = cast(
-            func.timezone("UTC", EventRecord.end_datetime)
-            + cast(func.coalesce(EventRecord.zone_offset, "+00:00"), Interval),
+            local_wall_clock(EventRecord.end_datetime, EventRecord.zone_offset, user_timezone(user_id)),
             Date,
         )
         rows = (
@@ -1357,7 +1359,10 @@ class EventRecordRepository(
         # date logic in fill_missing_sleep_scores_task so chart, score, and
         # session list all key on the same date.
         local_sleep_date = cast(
-            local_wall_clock(EventRecord.end_datetime, EventRecord.zone_offset, fallback_timezone), Date
+            local_wall_clock(
+                EventRecord.end_datetime, EventRecord.zone_offset, reading_timezone(user_id, fallback_timezone)
+            ),
+            Date,
         )
 
         per_provider = source_selection == SummarySourceSelection.PER_PROVIDER
@@ -1604,7 +1609,10 @@ class EventRecordRepository(
         sorted by start time.
         """
         local_sleep_date = cast(
-            local_wall_clock(EventRecord.end_datetime, EventRecord.zone_offset, fallback_timezone), Date
+            local_wall_clock(
+                EventRecord.end_datetime, EventRecord.zone_offset, reading_timezone(user_id, fallback_timezone)
+            ),
+            Date,
         )
         is_nap_expr = func.coalesce(SleepDetails.is_nap, False)
         duration_seconds = case(
@@ -1705,8 +1713,7 @@ class EventRecordRepository(
         """Each main sleep's value of these series, keyed by its source, series and the local day it ended on
         (the morning it scores): the provider's where it sent one, else ours."""
         local_end = cast(
-            func.timezone("UTC", EventRecord.end_datetime)
-            + cast(func.coalesce(EventRecord.zone_offset, "+00:00"), Interval),
+            local_wall_clock(EventRecord.end_datetime, EventRecord.zone_offset, user_timezone(user_id)),
             Date(),
         )
         rows = (
@@ -1740,8 +1747,7 @@ class EventRecordRepository(
         """Main sleep seconds and duration-weighted efficiency per local wake day and device, as the sleep
         summary counts them."""
         local_end = cast(
-            func.timezone("UTC", EventRecord.end_datetime)
-            + cast(func.coalesce(EventRecord.zone_offset, "+00:00"), Interval),
+            local_wall_clock(EventRecord.end_datetime, EventRecord.zone_offset, user_timezone(user_id)),
             Date,
         )
         has_efficiency = SleepDetails.sleep_efficiency_score.isnot(None)
@@ -1848,7 +1854,10 @@ class EventRecordRepository(
         - elevation_meters, distance_meters, energy_burned_kcal
         """
         local_workout_date = cast(
-            local_wall_clock(self.model.end_datetime, self.model.zone_offset, fallback_timezone), Date
+            local_wall_clock(
+                self.model.end_datetime, self.model.zone_offset, reading_timezone(user_id, fallback_timezone)
+            ),
+            Date,
         )
 
         results = (
@@ -2002,8 +2011,8 @@ class EventRecordRepository(
 
 
 def local_days(source_id: UUID, start: datetime, end: datetime, zone_offset: str | None) -> list[tuple[UUID, date]]:
-    """The local days an event starts and ends on: rolling either up recomputes the event's own rows (a day's
-    rollup reaches every session overlapping it), and no day row depends on an event. Every day in between
-    would queue a 28-day cycle, or a span sent by mistake, a day at a time."""
-    first, last = local_date(start, zone_offset), local_date(end, zone_offset)
-    return [(source_id, day) for day in sorted({first, last})]
+    """The local days an event starts and ends on (every day either can fall on without an offset, as
+    ``dirty_local_days`` queues them): rolling either up recomputes the event's own rows (a day's rollup reaches
+    every session overlapping it), and no day row depends on an event. Every day in between would queue a 28-day
+    cycle, or a span sent by mistake, a day at a time."""
+    return sorted({*dirty_local_days(source_id, start, zone_offset), *dirty_local_days(source_id, end, zone_offset)})

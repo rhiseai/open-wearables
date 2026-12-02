@@ -8,6 +8,7 @@ from sqlalchemy import text
 from app.config import settings
 from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
+from app.repositories.local_day import local_clock_sql, timezone_column_sql
 from app.schemas.enums import EventCategory, HealthScoreCategory
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
@@ -15,6 +16,10 @@ from app.services.scores.sleep_service import sleep_score_service
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
+
+# The session's local end, by the day rule: its own offset, else its user's timezone, else UTC; as a timestamptz
+# whose UTC reading is that wall clock, as build_internal_sleep_scores stores it.
+_LOCAL_END = local_clock_sql("er", timezone_column_sql("u"), "end_datetime")
 
 # Find all non-nap sleep sessions that have no corresponding OW sleep score.
 # The match is on event_record_id (direct FK) so each session gets exactly one
@@ -29,10 +34,11 @@ _MISSING_SCORES_QUERY = text(f"""
         ds.user_id,
         ds.id AS data_source_id,
         er.id AS record_id,
-        (er.end_datetime + COALESCE(er.zone_offset, '+00:00')::interval)::date AS wake_date,
-        (er.end_datetime + COALESCE(er.zone_offset, '+00:00')::interval) AS local_end_datetime
+        ({_LOCAL_END})::date AS wake_date,
+        ({_LOCAL_END}) AT TIME ZONE 'UTC' AS local_end_datetime
     FROM event_record er
     JOIN data_source ds   ON ds.id = er.data_source_id
+    JOIN "user" u         ON u.id = ds.user_id
     JOIN sleep_details sd ON sd.record_id = er.id
     LEFT JOIN health_score hs
            ON hs.event_record_id = er.id
