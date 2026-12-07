@@ -1,13 +1,16 @@
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from pydantic import ValidationError
 from redis.exceptions import RedisError
 
 from app.database import DbSession
+from app.integrations import rollup_queue
 from app.integrations.celery.tasks.delete_user_webhook_payloads_task import delete_user_webhook_payloads
 from app.models import User
+from app.repositories.archival_repository import ArchivalSettingRepository
+from app.repositories.series_rollup_repository import SeriesRollupRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.model_crud.user_management import (
     UserConnectionSummary,
@@ -45,6 +48,7 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
             model=User,
             **kwargs,
         )
+        self.rollup_repo = SeriesRollupRepository()
 
     def get_count_in_range(self, db_session: DbSession, start_date: datetime, end_date: datetime) -> int:
         """Get count of users created within a date range."""
@@ -81,7 +85,42 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
         self._ensure_external_user_id_free(db_session, updater.external_user_id, current=user)
         update_data = updater.model_dump(exclude_unset=True)
         internal_updater = UserUpdateInternal(**update_data)
-        return self.crud.update(db_session, user, internal_updater)
+        first_timezone = user.timezone is None and update_data.get("timezone") is not None
+        user = self.crud.update(db_session, user, internal_updater)
+        if first_timezone:
+            self._replace_utc_days(db_session, user.id)
+        return user
+
+    def _replace_utc_days(self, db_session: DbSession, user_id: UUID) -> None:
+        """Roll up again the days placed on UTC before the user's timezone was known (RHISE-8595).
+
+        A later change of timezone recomputes nothing: the user travelled, and the days behind stay where they
+        were lived. The first one is not a move but the first word of where the user lives. Each such day and
+        the days next to it are queued, then its row is deleted, since a series whose samples moved to the next
+        day would otherwise keep the old row; until the rollup reaches them, reads count those days from their
+        samples. Days retention emptied keep their rows. Runs after the timezone is committed, so a rollup
+        starting meanwhile already places the days by it.
+        """
+        rows = self.rollup_repo.utc_days(db_session, user_id, ArchivalSettingRepository().deleted_before(db_session))
+        if not rows:
+            return
+        one_day = timedelta(days=1)
+        try:
+            # A retention run that has not finished has emptied its source's days before this one
+            frozen = {
+                source_id: rollup_queue.source_deleted_before(source_id)
+                for source_id in {r.data_source_id for r in rows}
+            }
+            rows = [row for row in rows if not (floor := frozen[row.data_source_id]) or row.day >= floor]
+            rollup_queue.queue_dirty_days(
+                (row.data_source_id, row.day + shift) for row in rows for shift in (-one_day, timedelta(0), one_day)
+            )
+        except RedisError:
+            # Queued nothing, so the rows stay: the days remain on UTC rather than going missing.
+            logger.exception("Could not queue the user's UTC days for the rollup", user_id=user_id, days=len(rows))
+            return
+        self.rollup_repo.delete_day_rows(db_session, [row.id for row in rows])
+        db_session.commit()
 
     def delete(self, db_session: DbSession, object_id: UUID | str | int, raise_404: bool = False) -> User | None:
         """Delete a user by ID."""

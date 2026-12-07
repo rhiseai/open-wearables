@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Iterator
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
 from sqlalchemy import Row, text
@@ -108,6 +108,18 @@ _DAYS_BEFORE = text(f"""
         AND s.recorded_at < :hi AND {_SAMPLE_DAY} < :cutoff
 """)
 
+# Before a user had a timezone, a row without an offset of its own fell on its UTC day: our day rows at +00:00.
+# Days before :since have lost their samples to retention and keep the rows they have.
+_UTC_DAYS = text("""
+    SELECT a.id, a.data_source_id, (a.period_start AT TIME ZONE 'UTC')::date AS day
+    FROM series_aggregate a
+    JOIN data_source ds ON ds.id = a.data_source_id
+    WHERE ds.user_id = :user_id AND a.computed_by = :computed_by AND a.period_kind = :period_kind
+        AND a.zone_offset = '+00:00' AND a.period_start >= :since
+""")
+
+_DELETE_ROWS = text("DELETE FROM series_aggregate WHERE id = ANY(CAST(:ids AS uuid[]))")
+
 _SOURCES = text("SELECT id FROM data_source WHERE id > :after ORDER BY id LIMIT :limit")
 _SOURCES_REACHED = text("SELECT count(*) FILTER (WHERE id <= :reached), count(*) FROM data_source")
 
@@ -159,6 +171,20 @@ class SeriesRollupRepository:
         hi = utc_midnight(cutoff) + OFFSET_REACH
         rows = db_session.execute(_DAYS_BEFORE, {"source_id": source_id, "hi": hi, "cutoff": cutoff})
         return [row.day for row in rows]
+
+    def utc_days(self, db_session: DbSession, user_id: UUID, floor: date | None) -> list[Row]:
+        """The user's day rows placed on their UTC day (``id``, ``data_source_id``, ``day``), from ``floor`` on."""
+        params = {
+            "user_id": user_id,
+            "computed_by": ComputedBy.OPEN_WEARABLES,
+            "period_kind": PeriodKind.DAY,
+            "since": utc_midnight(floor) if floor else datetime.min.replace(tzinfo=timezone.utc),
+        }
+        return list(db_session.execute(_UTC_DAYS, params))
+
+    def delete_day_rows(self, db_session: DbSession, ids: list[UUID]) -> None:
+        if ids:
+            db_session.execute(_DELETE_ROWS, {"ids": ids})
 
     def _roll_up_days(
         self,
