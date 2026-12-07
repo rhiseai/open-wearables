@@ -11,9 +11,12 @@ Tests cover:
 - The sync projection and women's health flag on the detail endpoint
 """
 
+import zoneinfo
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from unittest.mock import patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from dirty_equals import IsDatetime, IsInt, IsList, IsPartialDict, IsUUID
@@ -943,6 +946,15 @@ class TestGetUserDetailProjection:
 class TestUserTimezone:
     """The user's IANA timezone, which places rows sent without an offset on the user's day."""
 
+    @pytest.fixture
+    def without_system_zones(self) -> Iterator[None]:
+        """Zone names resolve from the tzdata package only, as in the slim image without tzdata-legacy."""
+        zoneinfo.reset_tzpath(to=[])
+        ZoneInfo.clear_cache()
+        yield
+        zoneinfo.reset_tzpath()
+        ZoneInfo.clear_cache()
+
     def test_create_accepts_and_returns_a_timezone(self, client: TestClient, db: Session, api_v1_prefix: str) -> None:
         headers = api_key_headers(ApiKeyFactory().plain_key)
 
@@ -966,6 +978,22 @@ class TestUserTimezone:
         assert response.json()["timezone"] == "America/New_York"
         fetched = client.get(f"{api_v1_prefix}/users/{user.id}", headers=headers)
         assert fetched.json()["timezone"] == "America/New_York"
+
+    @pytest.mark.parametrize(
+        "timezone_name", ["US/Pacific", "US/Eastern", "Asia/Katmandu", "Asia/Saigon", "Europe/Kiev"]
+    )
+    def test_update_accepts_a_legacy_alias_without_the_systems_zone_files(
+        self, client: TestClient, db: Session, api_v1_prefix: str, timezone_name: str, without_system_zones: None
+    ) -> None:
+        # The image's Debian tzdata moved these names to tzdata-legacy; Lucie keeps them as the device sent them
+        user = UserFactory()
+        headers = api_key_headers(ApiKeyFactory().plain_key)
+
+        response = client.patch(f"{api_v1_prefix}/users/{user.id}", json={"timezone": timezone_name}, headers=headers)
+
+        assert response.status_code == 200, response.text
+        db.refresh(user)
+        assert user.timezone == timezone_name
 
     @pytest.mark.parametrize("timezone_name", ["Mars/Olympus_Mons", "+04:00", "x" * 65])
     def test_create_rejects_an_unknown_timezone(
