@@ -1,6 +1,5 @@
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-from logging import getLogger
 from uuid import UUID
 
 from celery import shared_task
@@ -9,14 +8,18 @@ from sqlalchemy import text
 from app.config import settings
 from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
+from app.repositories.local_day import local_clock_sql, timezone_column_sql
 from app.schemas.enums import EventCategory, HealthScoreCategory
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
 from app.services.scores.sleep_service import sleep_score_service
-from app.utils.sentry_helpers import log_and_capture_error
-from app.utils.structured_logging import log_structured
+from app.utils.structured_logging import get_logger
 
-logger = getLogger(__name__)
+logger = get_logger(__name__)
+
+# The session's local end, by the day rule: its own offset, else its user's timezone, else UTC; as a timestamptz
+# whose UTC reading is that wall clock, as build_internal_sleep_scores stores it.
+_LOCAL_END = local_clock_sql("er", timezone_column_sql("u"), "end_datetime")
 
 # Find all non-nap sleep sessions that have no corresponding OW sleep score.
 # The match is on event_record_id (direct FK) so each session gets exactly one
@@ -31,10 +34,11 @@ _MISSING_SCORES_QUERY = text(f"""
         ds.user_id,
         ds.id AS data_source_id,
         er.id AS record_id,
-        (er.end_datetime + COALESCE(er.zone_offset, '+00:00')::interval)::date AS wake_date,
-        (er.end_datetime + COALESCE(er.zone_offset, '+00:00')::interval) AS local_end_datetime
+        ({_LOCAL_END})::date AS wake_date,
+        ({_LOCAL_END}) AT TIME ZONE 'UTC' AS local_end_datetime
     FROM event_record er
     JOIN data_source ds   ON ds.id = er.data_source_id
+    JOIN "user" u         ON u.id = ds.user_id
     JOIN sleep_details sd ON sd.record_id = er.id
     LEFT JOIN health_score hs
            ON hs.event_record_id = er.id
@@ -75,11 +79,11 @@ def fill_missing_sleep_scores() -> dict:
         for user_id, data_source_id, record_id, wake_date, local_end in rows:
             records_by_user[user_id].append((record_id, data_source_id, wake_date, local_end))
 
-        log_structured(
-            logger,
-            "info",
-            f"Found {len(rows)} session(s) missing scores across {len(records_by_user)} user(s)",
+        logger.info(
+            "Found sleep sessions missing scores",
             task="fill_missing_sleep_scores",
+            missing_count=len(rows),
+            user_count=len(records_by_user),
         )
 
         total_saved = 0
@@ -102,17 +106,15 @@ def fill_missing_sleep_scores() -> dict:
                 except Exception as e:
                     user_db.rollback()
                     total_skipped += len(discovered)
-                    log_and_capture_error(
-                        e,
-                        logger,
+                    logger.error(
                         "Failed to fill sleep scores",
-                        extra={"user_id": str(uid), "task": "fill_missing_sleep_scores"},
+                        exc_info=e,
+                        user_id=str(uid),
+                        task="fill_missing_sleep_scores",
                     )
 
-        log_structured(
-            logger,
-            "info",
-            f"Sleep score fill complete: {total_saved} saved, {total_skipped} skipped",
+        logger.info(
+            "Sleep score fill complete",
             task="fill_missing_sleep_scores",
             saved=total_saved,
             skipped=total_skipped,

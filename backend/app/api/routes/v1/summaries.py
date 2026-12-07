@@ -16,7 +16,12 @@ from app.schemas.responses.dashboard import UserDataSummaryResponse, UserDataTim
 from app.schemas.utils import PaginatedResponse
 from app.services import ApiKeyDep, system_info_service
 from app.services.summaries_service import summaries_service
-from app.utils.dates import DateTimeQueryParam, parse_query_datetime, parse_query_end_datetime
+from app.utils.dates import (
+    DateTimeQueryParam,
+    FallbackTimezoneQueryParam,
+    parse_query_datetime,
+    parse_query_end_datetime,
+)
 from app.utils.pagination import DEFAULT_PAGE_SIZE, PageLimitQueryParam
 
 router = APIRouter()
@@ -33,15 +38,26 @@ def get_activity_summary(
     limit: PageLimitQueryParam = DEFAULT_PAGE_SIZE,
     sort_order: Annotated[str, Query(pattern="^(asc|desc)$")] = "asc",
     source_selection: SummarySourceSelection = SummarySourceSelection.PRIORITY,
+    timezone: FallbackTimezoneQueryParam = None,
 ) -> PaginatedResponse[ActivitySummary]:
     """Returns daily aggregated activity metrics.
+
+    Each day reports its highest-priority source; metrics it lacks are filled from lower-priority sources.
 
     Aggregates time-series data (steps, energy, heart rate, etc.) by day.
     """
     start_datetime = parse_query_datetime(start_date)
     end_datetime = parse_query_end_datetime(end_date)
     return summaries_service.get_activity_summaries(
-        db, user_id, start_datetime, end_datetime, cursor, limit, sort_order, source_selection=source_selection
+        db,
+        user_id,
+        start_datetime,
+        end_datetime,
+        cursor,
+        limit,
+        sort_order,
+        source_selection=source_selection,
+        fallback_timezone=timezone,
     )
 
 
@@ -52,6 +68,7 @@ def get_activity_totals(
     end_date: DateTimeQueryParam,
     db: DbSession,
     _api_key: ApiKeyDep,
+    timezone: FallbackTimezoneQueryParam = None,
 ) -> ActivityTotals:
     """Returns the period's daily activity added up: days, steps, distance and active energy.
 
@@ -59,7 +76,7 @@ def get_activity_totals(
     so a total matches what paging through them would add up to.
     """
     return summaries_service.get_activity_totals(
-        db, user_id, parse_query_datetime(start_date), parse_query_end_datetime(end_date)
+        db, user_id, parse_query_datetime(start_date), parse_query_end_datetime(end_date), fallback_timezone=timezone
     )
 
 
@@ -73,12 +90,20 @@ def get_sleep_summary(
     cursor: str | None = None,
     limit: PageLimitQueryParam = DEFAULT_PAGE_SIZE,
     source_selection: SummarySourceSelection = SummarySourceSelection.PRIORITY,
+    timezone: FallbackTimezoneQueryParam = None,
 ) -> PaginatedResponse[SleepSummary]:
     """Returns daily sleep metrics."""
     start_datetime = parse_query_datetime(start_date)
     end_datetime = parse_query_end_datetime(end_date)
     return summaries_service.get_sleep_summaries(
-        db, user_id, start_datetime, end_datetime, cursor, limit, source_selection=source_selection
+        db,
+        user_id,
+        start_datetime,
+        end_datetime,
+        cursor,
+        limit,
+        source_selection=source_selection,
+        fallback_timezone=timezone,
     )
 
 
@@ -91,21 +116,21 @@ def get_recovery_summary(
     _api_key: ApiKeyDep,
     cursor: str | None = None,
     limit: PageLimitQueryParam = DEFAULT_PAGE_SIZE,
+    source_selection: SummarySourceSelection = SummarySourceSelection.PRIORITY,
 ) -> PaginatedResponse[RecoverySummary]:
-    """Returns daily recovery metrics (recovery score, HRV, resting HR, SpO2).
+    """Returns daily recovery metrics (resting HR, HRV, SpO2, main sleep, recovery score).
 
-    **Warning - known limitation:** this endpoint currently returns data **only for WHOOP**.
-    Metrics are read from stored recovery-score records, which today are produced solely by
-    WHOOP, so users connected only to other providers (e.g. Apple Health) receive an empty
-    result even when the underlying resting HR, HRV and SpO2 are available. This is a bug.
+    One row per day from the highest-priority source, for every provider that supplies the
+    underlying data. The recovery score is set only where a recovery-score record exists.
 
-    These values will soon be computed from the timeseries we already store in the database
-    rather than from what a single provider reports, at which point recovery metrics will be
-    returned for all providers that supply the underlying data.
+    `source_selection=per_provider` returns one row per day and provider instead, each from that
+    provider's own devices only.
     """
     start_datetime = parse_query_datetime(start_date)
     end_datetime = parse_query_end_datetime(end_date)
-    return summaries_service.get_recovery_summaries(db, user_id, start_datetime, end_datetime, cursor, limit)
+    return summaries_service.get_recovery_summaries(
+        db, user_id, start_datetime, end_datetime, cursor, limit, source_selection=source_selection
+    )
 
 
 @router.get("/users/{user_id}/summaries/body")
@@ -144,7 +169,8 @@ def get_data_summary(
     """Returns per-user data counts grouped by series type, event type, and provider.
 
     Optionally scope the counts to a date window via `start_date` / `end_date` (data points are
-    filtered by `recorded_at`, events by their start time). Omitting both returns all-time counts.
+    filtered by `recorded_at`, a night's values by the night's start, events by their start time).
+    Omitting both returns all-time counts.
     """
     start_datetime = parse_query_datetime(start_date) if start_date is not None else None
     end_datetime = parse_query_end_datetime(end_date) if end_date is not None else None

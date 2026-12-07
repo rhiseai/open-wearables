@@ -1,16 +1,76 @@
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.constants.devices_map import normalize_device_model
-from app.schemas.enums import DeviceType, Resolution, SeriesType
-from app.utils.dates import ZoneOffset
+from app.schemas.enums import DeviceType, PeriodKind, Resolution, SeriesType
+from app.utils.dates import ZoneOffset, as_utc, iso_to_timezone, offset_to_iso
 from app.utils.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 
 from .source_filters import SourceFilterParams
+
+# A local midnight given as a bare instant, its offset not kept, falls on the date this long after it: right for
+# every offset from -11:00 (Samoa) to +13:00 (New Zealand in summer).
+LOCAL_MIDNIGHT_TO_DAY = timedelta(hours=13)
+
+
+def _offset(zone_offset: object) -> object:
+    """Providers spell UTC as "Z", None or "+00:00"; one form, as the sample's ZoneOffset does."""
+    return "+00:00" if zone_offset in (None, "Z") else zone_offset
+
+
+class CalendarPeriod(BaseModel):
+    """The calendar period a provider value stands for, with the offset that makes it local."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: PeriodKind = PeriodKind.DAY
+    start: datetime
+    end: datetime
+    # A provider day with no offset stays its date, as readers treat a missing offset as UTC.
+    zone_offset: str = Field("+00:00", pattern=r"^[+-]\d{2}:\d{2}$")
+
+    _utc_forms = field_validator("zone_offset", mode="before")(_offset)
+
+    @classmethod
+    def local_day(cls, start: datetime, seconds: int | None = None, zone_offset: str | None = None) -> Self:
+        """A day the provider starts at its own local midnight, given as an instant."""
+        return cls(start=start, end=start + timedelta(seconds=seconds or 86400), zone_offset=str(_offset(zone_offset)))
+
+    @classmethod
+    def of_date(cls, day: date | str, zone_offset: str | None = None) -> Self:
+        """A provider's date (or YYYY-MM-DD): local midnight when the offset is known, UTC midnight otherwise."""
+        offset = str(_offset(zone_offset))
+        start = datetime.combine(
+            date.fromisoformat(day) if isinstance(day, str) else day, time(), iso_to_timezone(offset)
+        )
+        return cls(start=start, end=start + timedelta(days=1), zone_offset=offset)
+
+    @classmethod
+    def of_local_midnight(cls, instant: datetime) -> Self:
+        """A day the provider gives only as the instant of its local midnight, without the offset: the date
+        LOCAL_MIDNIGHT_TO_DAY on, at the offset that puts the instant on that date's midnight. The aggregate
+        backfill dates the samples such a provider stored before the aggregate tables the same way."""
+        instant = as_utc(instant)
+        day = (instant + LOCAL_MIDNIGHT_TO_DAY).date()
+        offset = datetime.combine(day, time(), timezone.utc) - instant
+        return cls.of_date(day, offset_to_iso(int(offset.total_seconds())))
+
+
+StatColumn = Literal["sum", "avg", "min", "max", "last"]
+
+
+class SessionValue(BaseModel):
+    """The event record (a sleep, a workout) a provider value describes."""
+
+    model_config = ConfigDict(frozen=True)
+
+    record_id: UUID
+    # None: the column the series type is read from. Set when the provider reports another statistic.
+    stat: StatColumn | None = None
 
 
 class TimeSeriesSampleBase(BaseModel):
@@ -23,6 +83,7 @@ class TimeSeriesSampleBase(BaseModel):
     )
     recorded_at: datetime
     zone_offset: ZoneOffset = None
+    window_seconds: int | None = Field(None, gt=0)
     value: Decimal | float | int
     series_type: SeriesType
     # True = daily total. False/None = not a daily total (summable sample); aggregation
@@ -42,6 +103,9 @@ class TimeSeriesSampleCreate(TimeSeriesSampleBase):
     device_id: str | None = None
     source_app_id: str | None = None
     device_manufacturer: str | None = None
+    # Set on a provider's day or session value: it is also written to the matching aggregate table.
+    period: CalendarPeriod | None = None
+    session: SessionValue | None = None
 
 
 class TimeSeriesSampleUpdate(TimeSeriesSampleBase):
@@ -52,19 +116,19 @@ class TimeSeriesSampleResponse(TimeSeriesSampleBase):
     """Generic response payload for data point series."""
 
     id: UUID
-    data_source_id: UUID
+    data_source_id: UUID  # ty:ignore[incompatible-mutable-override]
 
 
 class HeartRateSampleCreate(TimeSeriesSampleCreate):
     """Create payload for heart rate samples."""
 
-    series_type: Literal[SeriesType.heart_rate] = SeriesType.heart_rate
+    series_type: Literal[SeriesType.heart_rate] = SeriesType.heart_rate  # ty:ignore[incompatible-mutable-override]
 
 
 class StepSampleCreate(TimeSeriesSampleCreate):
     """Create payload for step count samples."""
 
-    series_type: Literal[SeriesType.steps] = SeriesType.steps
+    series_type: Literal[SeriesType.steps] = SeriesType.steps  # ty:ignore[incompatible-mutable-override]
 
 
 class TimeSeriesQueryParams(SourceFilterParams):
@@ -72,7 +136,13 @@ class TimeSeriesQueryParams(SourceFilterParams):
 
     start_datetime: datetime | None = Field(None, description="Lower bound (inclusive) for recorded timestamp")
     end_datetime: datetime | None = Field(None, description="Upper bound (inclusive) for recorded timestamp")
-    limit: int = Field(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="Maximum number of samples to return")
+    limit: int = Field(
+        DEFAULT_PAGE_SIZE,
+        ge=1,
+        le=MAX_PAGE_SIZE,
+        description="Maximum number of samples to return; for 1day, 1week and 1month the number of periods, fewer "
+        "when every series of every source is asked for. Follow next_cursor for the rest.",
+    )
     cursor: str | None = Field(
         None,
         description="Pagination cursor (use next_cursor for forward, previous_cursor for backward)",
