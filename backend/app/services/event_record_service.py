@@ -102,6 +102,15 @@ logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
+class NapFlagChange:
+    """One stored sleep session whose nap flag a re-marking changed (RHISE-8844)."""
+
+    record_id: UUID
+    wake_date: date
+    is_nap: bool
+
+
+@dataclass(frozen=True)
 class _RecordSnapshot:
     """Plain-Python snapshot of EventRecord fields used by the outgoing webhook.
 
@@ -453,6 +462,60 @@ class EventRecordService(
         creators = sleep_score_service.build_internal_sleep_scores(db_session, user_id, sessions)
         if creators:
             self.health_score_repo.bulk_create(db_session, creators)
+
+    def remark_sleep_naps(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        data_source_id: UUID,
+        start_time: datetime,
+        end_time: datetime,
+        *,
+        apply: bool,
+    ) -> list[NapFlagChange]:
+        """Mark again the naps of one source's sessions ending in ``[start_time, end_time)`` (RHISE-8844).
+
+        For history written before the nap rule: every wake date in the window is marked as a write of that day
+        would mark it, and the days whose flags change are rescored. Without ``apply`` the marking is undone and
+        only the changes are returned. Holds the user's sleep writer lock until the caller ends the transaction;
+        the caller commits or rolls back.
+        """
+        self.lock_sleep_user(db_session, user_id)
+        fallback_timezone = stored_timezone(db_session, user_id)
+        stored = [
+            (record, detail)
+            for record in self.crud.get_sleep_sessions_ending_between(db_session, data_source_id, start_time, end_time)
+            if (detail := record.sleep_detail) is not None
+        ]
+        if not stored:
+            return []
+        before = {
+            record.id: (bool(detail.is_nap), local_date(record.end_datetime, record.zone_offset, fallback_timezone))
+            for record, detail in stored
+        }
+        keep_source_naps = self._source_flags_own_naps(db_session, data_source_id)
+        savepoint = db_session.begin_nested()
+        self._mark_naps(
+            db_session,
+            data_source_id,
+            {wake_date for _, wake_date in before.values()},
+            keep_source_naps=keep_source_naps,
+            fallback_timezone=fallback_timezone,
+        )
+        changes = [
+            NapFlagChange(record_id=record.id, wake_date=before[record.id][1], is_nap=bool(detail.is_nap))
+            for record, detail in stored
+            if bool(detail.is_nap) != before[record.id][0]
+        ]
+        if not apply:
+            savepoint.rollback()
+            return changes
+        if changes:
+            self._recompute_sleep_scores(
+                db_session, user_id, {change.wake_date for change in changes}, fallback_timezone=fallback_timezone
+            )
+        savepoint.commit()
+        return changes
 
     def mark_sleep_naps_after_write(self, db_session: DbSession, user_id: UUID, record: EventRecord) -> None:
         """Mark the naps of a stored session's wake date and rescore it, then commit.
