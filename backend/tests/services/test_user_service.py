@@ -9,19 +9,35 @@ Tests cover:
 - Counting users in date range
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from redis.exceptions import RedisError
 from sqlalchemy.orm import Session
 
+from app.integrations import rollup_queue
 from app.integrations.redis_client import get_redis_client
+from app.integrations.rollup_queue import mark_source_deleted_before, pop_dirty_days
+from app.models import DataSource, SeriesAggregate, User
+from app.models.archival_setting import ArchivalSetting
+from app.repositories.series_aggregate_repository import LOCAL_DAY
+from app.repositories.series_rollup_repository import SeriesRollupRepository
+from app.schemas.enums import ComputedBy, ProviderName
 from app.schemas.model_crud.user_management import UserCreate, UserUpdate
 from app.schemas.providers.mobile_sdk import SleepState
 from app.services.sdk.sleep_service import active_users_key, key, save_sleep_state, source_states_key
 from app.services.user_service import user_service
 from app.utils.exceptions import ConflictError, NotFoundError
-from tests.factories import UserFactory
+from tests.factories import (
+    DataPointSeriesFactory,
+    DataSourceFactory,
+    SeriesTypeDefinitionFactory,
+    UserFactory,
+    roll_up_everything,
+)
 
 
 class TestUserServiceCreate:
@@ -319,3 +335,76 @@ class TestUserServiceGetCountInRange:
 
         # Assert
         assert count == 0
+
+
+# 01:30 on 27 December in Dubai (UTC+4), still the 26th in UTC.
+_DUBAI_NIGHT = datetime(2025, 12, 26, 21, 30, tzinfo=timezone.utc)
+
+
+class TestFirstTimezone:
+    """Days rolled up on UTC before the user's timezone was known are rolled up again once it is (RHISE-8595)."""
+
+    @staticmethod
+    def _steps_rolled_up(db: Session, user_timezone: str | None = None) -> tuple[User, DataSource]:
+        user = UserFactory(timezone=user_timezone)
+        source = DataSourceFactory(user=user, provider=ProviderName.APPLE, source="apple")
+        steps = SeriesTypeDefinitionFactory.get_or_create_steps()
+        DataPointSeriesFactory(mapping=source, series_type=steps, value=Decimal(500), recorded_at=_DUBAI_NIGHT)
+        roll_up_everything(db)
+        db.commit()
+        return user, source
+
+    @staticmethod
+    def _our_days(db: Session) -> list[tuple[date, str, Decimal | None]]:
+        rows = db.query(SeriesAggregate, LOCAL_DAY).filter(SeriesAggregate.computed_by == ComputedBy.OPEN_WEARABLES)
+        return sorted((day, row.zone_offset, row.sum) for row, day in rows)
+
+    def test_the_first_timezone_moves_a_utc_day_to_the_users_day(self, db: Session) -> None:
+        user, source = self._steps_rolled_up(db)
+        assert self._our_days(db) == [(date(2025, 12, 26), "+00:00", Decimal("500"))]
+
+        user_service.update(db, user.id, UserUpdate(timezone="Asia/Dubai"))
+
+        queued = pop_dirty_days(100)
+        assert sorted(queued) == [(source.id, date(2025, 12, day)) for day in (25, 26, 27)]
+        # Read from the samples until the rollup gets there
+        assert self._our_days(db) == []
+        SeriesRollupRepository().roll_up(db, source.id, [day for _, day in queued])
+        assert self._our_days(db) == [(date(2025, 12, 27), "+04:00", Decimal("500"))]
+
+    def test_a_changed_timezone_recomputes_nothing(self, db: Session) -> None:
+        user, _ = self._steps_rolled_up(db, user_timezone="Europe/London")
+
+        user_service.update(db, user.id, UserUpdate(timezone="Asia/Dubai"))
+
+        assert pop_dirty_days(100) == []
+        assert self._our_days(db) == [(date(2025, 12, 26), "+00:00", Decimal("500"))]
+
+    def test_days_retention_emptied_keep_their_rows(self, db: Session) -> None:
+        user, _ = self._steps_rolled_up(db)
+        db.merge(ArchivalSetting(id=1, rollup_enabled=True, delete_after_days=30, deleted_before=date(2025, 12, 27)))
+        db.commit()
+
+        user_service.update(db, user.id, UserUpdate(timezone="Asia/Dubai"))
+
+        assert pop_dirty_days(100) == []
+        assert self._our_days(db) == [(date(2025, 12, 26), "+00:00", Decimal("500"))]
+
+    def test_days_an_unfinished_retention_run_emptied_keep_their_rows(self, db: Session) -> None:
+        user, source = self._steps_rolled_up(db)
+        mark_source_deleted_before(source.id, date(2025, 12, 27))
+
+        user_service.update(db, user.id, UserUpdate(timezone="Asia/Dubai"))
+
+        assert pop_dirty_days(100) == []
+        assert self._our_days(db) == [(date(2025, 12, 26), "+00:00", Decimal("500"))]
+
+    def test_without_the_queue_the_rows_stay(self, db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+        user, _ = self._steps_rolled_up(db)
+        monkeypatch.setattr(rollup_queue, "queue_dirty_days", Mock(side_effect=RedisError("down")))
+
+        updated = user_service.update(db, user.id, UserUpdate(timezone="Asia/Dubai"))
+
+        assert updated is not None
+        assert updated.timezone == "Asia/Dubai"
+        assert self._our_days(db) == [(date(2025, 12, 26), "+00:00", Decimal("500"))]

@@ -100,13 +100,24 @@ def mark_dirty_days(db_session: DbSession, days: Iterable[tuple[UUID, date]]) ->
     @sa_event.listens_for(db_session, "after_commit", once=True)
     def _queue(_session: DbSession) -> None:
         try:
-            pipe = get_redis_client().pipeline()
-            pipe.zadd(DIRTY_DAYS_KEY, _scored(members))
-            _index_by_source(pipe, members)
-            pipe.execute()
+            _push(members)
         except Exception as exc:
             # The day stays rolled up as it was; the next write to it, or the backfill, queues it again.
             logger.error("Failed to queue days for the rollup", exc_info=exc, days=len(members))
+
+
+def queue_dirty_days(days: Iterable[tuple[UUID, date]]) -> None:
+    """Queue (data source, local day) pairs now, for a caller that must know they are queued; raises when Redis
+    does."""
+    if members := set(_members(days)):
+        _push(members)
+
+
+def _push(members: set[str]) -> None:
+    pipe = get_redis_client().pipeline()
+    pipe.zadd(DIRTY_DAYS_KEY, _scored(members))
+    _index_by_source(pipe, members)
+    pipe.execute()
 
 
 def pop_dirty_days(count: int) -> list[tuple[UUID, date]]:

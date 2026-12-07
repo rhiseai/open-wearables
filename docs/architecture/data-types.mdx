@@ -398,6 +398,8 @@ The `resolution` parameter downsamples timeseries server-side:
 A sample's local day is that of its own `zone_offset`. A sample sent without one (most Apple Health
 samples, Polar) falls on the local day of the user's `timezone` (an IANA name set with `POST /users` or
 `PATCH /users/{user_id}`) at the moment it was recorded, and on its UTC day when the user has none.
+Setting a user's `timezone` for the first time rolls their days up again, so days stored on UTC
+before move to the user's day. A later change does not: the days already lived stay where they are.
 
 Buckets up to `1hour` are grouped per data source, so two devices reporting the same minute stay
 two points. Rate metrics (heart rate, power) are averaged and counters (steps, energy) are summed.
