@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.14"
 
 [[package]]
@@ -1189,6 +1189,7 @@ dependencies = [
     { name = "sentry-sdk", extra = ["fastapi"] },
     { name = "sqlalchemy" },
     { name = "svix" },
+    { name = "tzdata" },
 ]
 
 [package.optional-dependencies]
@@ -1257,6 +1258,7 @@ requires-dist = [
     { name = "sentry-sdk", extras = ["fastapi"], specifier = ">=2.75.0" },
     { name = "sqlalchemy", specifier = ">=2.1.9" },
     { name = "svix", specifier = ">=2.10.0" },
+    { name = "tzdata", specifier = ">=2026.6" },
 ]
 provides-extras = ["otel"]
 
