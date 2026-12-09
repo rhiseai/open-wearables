@@ -68,6 +68,8 @@ STRAVA_CLIENT_ID                  providers/strava-client-id                 opt
 STRAVA_CLIENT_SECRET              providers/strava-client-secret             optional
 WITHINGS_CLIENT_ID                providers/withings-client-id               required
 WITHINGS_CLIENT_SECRET            providers/withings-client-secret           required
+ULTRAHUMAN_CLIENT_ID              providers/ultrahuman-client-id             required
+ULTRAHUMAN_CLIENT_SECRET          providers/ultrahuman-client-secret         required
 TABLE
 
 [[ -r "$BASE_ENV" ]] || die "missing non-secret base file: $BASE_ENV"
