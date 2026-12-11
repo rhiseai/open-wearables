@@ -504,9 +504,7 @@ class BaseOAuthTemplate(ABC):
                 deleted = DataSourceRepository().delete_user_provider_data(
                     db, user_id, ProviderName(self.provider_name)
                 )
-                log_structured(
-                    logger,
-                    "warning",
+                logger.warning(
                     "Provider account switched, previous account data deleted",
                     action="provider_account_switched",
                     provider=self.provider_name,
