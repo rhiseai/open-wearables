@@ -40,7 +40,7 @@ from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.schemas.webhooks.event_types import EVENT_TYPE_DESCRIPTIONS, WebhookEventType
 from app.services.outgoing_webhooks import svix as svix_service
-from app.services.outgoing_webhooks.batching import collect_sdk_webhooks
+from app.services.outgoing_webhooks.batching import MAX_REALTIME_EVENTS_PER_SDK_BATCH, collect_sdk_webhooks
 from app.services.outgoing_webhooks.events import (
     _dispatch,
     _safe_key,
@@ -430,6 +430,68 @@ class TestWebhookEmit:
 
         assert mock_task.send_task.call_count == 65
         assert summary["emitted"] == 65
+        assert summary["suppressed"] == 0
+
+    @patch("app.services.outgoing_webhooks.events.celery_app")
+    def test_historical_sdk_batch_emits_only_recent_weigh_ins(self, mock_task: MagicMock) -> None:
+        now = datetime.now(timezone.utc)
+        old, recent = (now - timedelta(days=10)).isoformat(), (now - timedelta(hours=2)).isoformat()
+        with collect_sdk_webhooks("batch-weigh-in-history", historical=True) as batch:
+            on_timeseries_batch_saved(
+                user_id=uuid4(),
+                provider="apple",
+                series_type="weight",
+                sample_count=2,
+                start_time=old,
+                end_time=recent,
+                samples=[{"timestamp": old, "value": 81.0}, {"timestamp": recent, "value": 80.2}],
+            )
+        summary = batch.flush()
+
+        mock_task.send_task.assert_called_once()
+        event_type, payload = mock_task.send_task.call_args.kwargs["args"][:2]
+        assert event_type == "body_composition.created"
+        assert [sample["value"] for sample in payload["data"]["samples"]] == [80.2]
+        assert (payload["data"]["sample_count"], payload["data"]["start_time"]) == (1, recent)
+        assert summary == {"historical": True, "emitted": 1, "coalesced": 0, "suppressed": 0}
+
+    @patch("app.services.outgoing_webhooks.events.celery_app")
+    def test_historical_sdk_batch_suppresses_old_weigh_ins(self, mock_task: MagicMock) -> None:
+        old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        with collect_sdk_webhooks("batch-old-weigh-in", historical=True) as batch:
+            on_timeseries_batch_saved(
+                user_id=uuid4(),
+                provider="apple",
+                series_type="weight",
+                sample_count=1,
+                samples=[{"timestamp": old, "value": 81.0}],
+            )
+        summary = batch.flush()
+
+        mock_task.send_task.assert_not_called()
+        assert summary["suppressed"] == 1
+
+    @patch("app.services.outgoing_webhooks.events.celery_app")
+    def test_realtime_event_cap_never_cuts_a_weigh_in(self, mock_task: MagicMock) -> None:
+        with collect_sdk_webhooks("batch-cap-weigh-in", historical=False) as batch:
+            for index in range(MAX_REALTIME_EVENTS_PER_SDK_BATCH):
+                _dispatch(
+                    "workout.created",
+                    {"type": "workout.created", "data": {"index": index}},
+                    coalesce_key=f"workout.{index}",
+                )
+            on_timeseries_batch_saved(
+                user_id=uuid4(),
+                provider="apple",
+                series_type="weight",
+                sample_count=1,
+                samples=[{"timestamp": "2026-01-01T00:00:00+00:00", "value": 80.2}],
+            )
+        summary = batch.flush()
+
+        sent = [call.kwargs["args"][0] for call in mock_task.send_task.call_args_list]
+        assert sent.count("body_composition.created") == 1
+        assert summary["emitted"] == MAX_REALTIME_EVENTS_PER_SDK_BATCH + 1
         assert summary["suppressed"] == 0
 
     def test_on_timeseries_skips_unmapped_series_type(self, mocker: MockerFixture) -> None:

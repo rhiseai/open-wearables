@@ -4,7 +4,8 @@ Tests for process_apple_upload Celery task.
 Tests Apple Health data import processing with user validation.
 """
 
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -18,6 +19,7 @@ from app.config import settings
 from app.integrations.celery.tasks.process_sdk_upload_task import _batch_outcomes, process_sdk_upload
 from app.schemas.responses.upload import UploadDataResponse
 from app.schemas.sync_status import SyncScope, SyncStatus
+from app.services.sdk_sync_state import SDK_REALTIME_ITEM_LIMIT
 from tests.factories import UserFactory
 
 
@@ -334,3 +336,62 @@ class TestBatchOutcomes:
             ("heart_rate", SyncStatus.SUCCESS),
             ("weather_temperature", SyncStatus.SUCCESS),
         ]
+
+
+def _sdk_record(record_id: str, metric_type: str, value: float, unit: str, at: datetime) -> dict[str, Any]:
+    stamp = at.isoformat()
+    return {
+        "id": record_id,
+        "type": metric_type,
+        "unit": unit,
+        "value": value,
+        "startDate": stamp,
+        "endDate": stamp,
+        "source": {"name": "iPhone", "bundleIdentifier": "com.apple.health"},
+    }
+
+
+class TestLargeUploadWebhooks:
+    """An upload over the realtime limit is muted as historical, but a weigh-in in it still goes out (RHISE-8283)."""
+
+    def test_a_recent_weigh_in_reaches_the_consumer_beside_a_large_heart_rate_payload(
+        self, db: Session, mocker: MockerFixture
+    ) -> None:
+        user = UserFactory()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        heart_rate = [
+            _sdk_record(
+                f"hr-{i}", "HKQuantityTypeIdentifierHeartRate", 60 + i % 40, "count/min", now - timedelta(minutes=i)
+            )
+            for i in range(SDK_REALTIME_ITEM_LIMIT + 1)
+        ]
+        old_weigh_in = _sdk_record("w-old", "HKQuantityTypeIdentifierBodyMass", 81.0, "kg", now - timedelta(days=30))
+        weigh_in = _sdk_record("w-new", "HKQuantityTypeIdentifierBodyMass", 80.2, "kg", now - timedelta(hours=2))
+        content = json.dumps(
+            {
+                "provider": "apple",
+                "sdkVersion": "1.0.0",
+                "syncTimestamp": now.isoformat(),
+                "data": {"records": [*heart_rate, old_weigh_in, weigh_in]},
+            }
+        )
+        session_local = mocker.patch(f"{_MODULE}.SessionLocal", autospec=True)
+        session_local.return_value.__enter__ = MagicMock(return_value=db)
+        session_local.return_value.__exit__ = MagicMock(return_value=None)
+        mocker.patch("app.integrations.rollup_queue.roll_up_soon", autospec=True)
+        mocker.patch("app.services.outgoing_webhooks.svix.is_enabled", autospec=True, return_value=True)
+        mocker.patch.object(settings, "outgoing_webhooks_timeseries_events", "all")
+        dispatch = mocker.patch("app.services.outgoing_webhooks.events.celery_app", autospec=True)
+        batch_logger = mocker.patch("app.services.outgoing_webhooks.batching.logger", autospec=True)
+
+        process_sdk_upload(content=content, content_type="application/json", user_id=str(user.id), provider="apple")
+
+        sent = [call.kwargs["args"] for call in dispatch.send_task.call_args_list]
+        event_types = [event_type for event_type, *_ in sent]
+        assert "heart_rate.created" not in event_types
+        [body] = [payload["data"] for event_type, payload, *_ in sent if event_type == "body_composition.created"]
+        assert [(sample["type"], sample["value"]) for sample in body["samples"]] == [("weight", 80.2)]
+        assert body["sample_count"] == 1
+        summary = batch_logger.info.call_args.kwargs
+        assert summary["historical"] is True
+        assert summary["suppressed"] >= 1

@@ -531,7 +531,7 @@ Each entry in `samples` matches the schema returned by `GET /api/v1/users/{user_
 </Note>
 
 <Note>
-  **Mobile SDK syncs are bounded.** One realtime SDK upload emits at most 64 coalesced product events. Initial historical exports suppress per-record realtime notifications and emit the compact `sync.completed` lifecycle event instead. Use the pull API for historical backfill and reconciliation.
+  **Mobile SDK syncs are bounded.** One realtime SDK upload emits at most 64 coalesced product events; `body_composition.created` is never cut by that cap. Initial historical exports, and any upload with more than 250 items of one data type, suppress per-record realtime notifications and emit the compact `sync.completed` lifecycle event instead. Sleep and workouts that ended in the last 3 days, and body-composition samples (a weigh-in) from the last 3 days, are still emitted; a `body_composition.created` event from such an upload carries only those recent samples. Use the pull API for historical backfill and reconciliation.
 </Note>
 
 The pull API (`GET /api/v1/users/{user_id}/timeseries`) remains available for backfill, reconciliation, or recovery after missed deliveries.

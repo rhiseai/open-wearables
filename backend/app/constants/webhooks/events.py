@@ -115,6 +115,11 @@ SERIES_TYPE_TO_GROUP_EVENT: dict[str, str] = {
     "weather_humidity": WebhookEventType.ENVIRONMENTAL_CREATED,
 }
 
+# Group events a consumer acts on one sample at a time, like a session: a weigh-in updates a
+# weight goal. They are rare, so they are never gated by subscription, and a mobile SDK upload
+# muted as historical still emits their recent samples.
+PRODUCT_TIMESERIES_EVENT_TYPES: frozenset[str] = frozenset({WebhookEventType.BODY_COMPOSITION_CREATED.value})
+
 # Backwards-compat alias (was the only mapping before granular events were added)
 SERIES_TYPE_TO_WEBHOOK_EVENT = SERIES_TYPE_TO_GROUP_EVENT
 
