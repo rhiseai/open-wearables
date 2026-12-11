@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
+from app.constants.webhooks.events import PRODUCT_TIMESERIES_EVENT_TYPES, SERIES_TYPE_TO_GROUP_EVENT
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -20,20 +21,24 @@ RECENT_SESSION_WINDOW = timedelta(days=3)
 _SESSION_EVENT_TYPES = frozenset({"sleep.created", "sleep.updated", "workout.created"})
 
 
+def _is_recent(timestamp: object) -> bool:
+    """Whether an ISO timestamp falls inside the window that survives historical suppression."""
+    if not isinstance(timestamp, str):
+        return False
+    try:
+        at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.astimezone(timezone.utc) >= datetime.now(timezone.utc) - RECENT_SESSION_WINDOW
+
+
 def _is_recent_session_event(event_type: str, payload: dict[str, Any]) -> bool:
     """Return whether a session event is recent enough to survive historical suppression."""
     if event_type not in _SESSION_EVENT_TYPES:
         return False
-    end_time = payload.get("data", {}).get("end_time")
-    if not isinstance(end_time, str):
-        return False
-    try:
-        ended_at = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if ended_at.tzinfo is None:
-        ended_at = ended_at.replace(tzinfo=timezone.utc)
-    return ended_at.astimezone(timezone.utc) >= datetime.now(timezone.utc) - RECENT_SESSION_WINDOW
+    return _is_recent(payload.get("data", {}).get("end_time"))
 
 
 @dataclass
@@ -102,15 +107,23 @@ class SDKWebhookBatch:
         samples: list[dict[str, Any]],
         sync: dict[str, str] | None = None,
     ) -> None:
+        # A weigh-in is acted on like a session: its recent samples are neither muted with the
+        # bulk series of a historical or large upload nor cut by the realtime cap.
+        product = SERIES_TYPE_TO_GROUP_EVENT.get(series_type) in PRODUCT_TIMESERIES_EVENT_TYPES
         if self.historical:
-            self.suppressed += 1
-            return
+            if product:
+                samples = [sample for sample in samples if _is_recent(sample.get("timestamp"))]
+            if not product or not samples:
+                self.suppressed += 1
+                return
+            timestamps = [sample["timestamp"] for sample in samples]
+            sample_count, start_time, end_time = len(samples), min(timestamps), max(timestamps)
         # Writes of different runs stay apart: each event names the run that produced it.
         run_id = sync.get("run_id") if sync else None
         key = (user_id, provider, series_type, run_id)
         aggregate = self._timeseries.get(key)
         if aggregate is None:
-            if len(self._events) + len(self._timeseries) >= MAX_REALTIME_EVENTS_PER_SDK_BATCH:
+            if not product and len(self._events) + len(self._timeseries) >= MAX_REALTIME_EVENTS_PER_SDK_BATCH:
                 self.suppressed += 1
                 return
             aggregate = TimeseriesAggregate(user_id=user_id, provider=provider, series_type=series_type, sync=sync)
@@ -138,18 +151,18 @@ class SDKWebhookBatch:
                 idempotency_key=pending.idempotency_key,
             ):
                 emitted += 1
-        if not self.historical:
-            for aggregate in self._timeseries.values():
-                emitted += _emit_timeseries_batch_now(
-                    user_id=aggregate.user_id,
-                    provider=aggregate.provider,
-                    series_type=aggregate.series_type,
-                    sample_count=aggregate.sample_count,
-                    start_time=aggregate.start_time,
-                    end_time=aggregate.end_time,
-                    samples=aggregate.samples,
-                    sync=aggregate.sync,
-                )
+        # A historical batch holds only the recent samples of product series.
+        for aggregate in self._timeseries.values():
+            emitted += _emit_timeseries_batch_now(
+                user_id=aggregate.user_id,
+                provider=aggregate.provider,
+                series_type=aggregate.series_type,
+                sample_count=aggregate.sample_count,
+                start_time=aggregate.start_time,
+                end_time=aggregate.end_time,
+                samples=aggregate.samples,
+                sync=aggregate.sync,
+            )
         summary: dict[str, int | bool] = {
             "historical": self.historical,
             "emitted": emitted,
