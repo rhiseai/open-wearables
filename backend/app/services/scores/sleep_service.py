@@ -9,22 +9,24 @@ four-pillar algorithm (duration, stages, consistency, interruptions):
 """
 
 from datetime import date, datetime, timedelta, timezone
-from logging import Logger, getLogger
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 
 from app.algorithms.config_algorithms import sleep_config
-from app.algorithms.sleep import SleepScoreResult, calculate_overall_sleep_score
-from app.constants.sleep import SleepStageType
+from app.algorithms.sleep import SleepScoreResult, awakenings, calculate_overall_sleep_score
 from app.database import DbSession
 from app.models import EventRecord, SleepDetails
 from app.repositories.event_record_repository import EventRecordRepository
+from app.repositories.local_day import stored_timezone
 from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName
 from app.schemas.model_crud.activities import EventRecordQueryParams, HealthScoreCreate, ScoreComponent
 from app.schemas.model_crud.activities.sleep import SleepStage
-from app.utils.exceptions import ResourceNotFoundError, handle_exceptions
-from app.utils.structured_logging import log_structured
+from app.utils.dates import local_datetime
+from app.utils.exceptions import ResourceNotFoundError
+from app.utils.structured_logging import get_logger
+
+logger = get_logger(__name__)
 
 
 class WasoData(BaseModel):
@@ -35,59 +37,21 @@ class WasoData(BaseModel):
 class SleepScoreService:
     """Service for computing per-night sleep scores."""
 
-    def __init__(self, log: Logger):
-        self.logger = log
+    def __init__(self):
         self.event_record_repo = EventRecordRepository(EventRecord)
-
-    @staticmethod
-    def _apply_zone_offset(dt: datetime, zone_offset: str | None) -> datetime:
-        """Return dt converted to local time using the stored zone_offset string.
-
-        Falls back to the original value when zone_offset is unavailable so that
-        providers that omit it continue to work unchanged.
-        """
-        if zone_offset is None:
-            return dt
-        sign = 1 if zone_offset[0] == "+" else -1
-        hours, minutes = int(zone_offset[1:3]), int(zone_offset[4:6])
-        offset = timedelta(hours=sign * hours, minutes=sign * minutes)
-        tz = timezone(offset)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(tz)
 
     def _parse_wearable_stages_for_interruptions(
         self,
         sleep_stages: list[SleepStage],
-    ) -> WasoData:
+    ) -> WasoData | None:
         """Strip sleep latency and morning lying-in-bed periods to calculate true WASO.
 
-        Returns total WASO minutes and individual awakening durations.
+        Returns total WASO minutes and individual awakening durations; None without a sleep stage.
         """
-        if not sleep_stages:
-            return WasoData(total_awake_minutes=0.0, awakening_durations=[])
-
-        sleep_indices = [i for i, s in enumerate(sleep_stages) if s.stage != SleepStageType.AWAKE]
-        if not sleep_indices:
-            return WasoData(total_awake_minutes=0.0, awakening_durations=[])
-
-        first_sleep_idx = sleep_indices[0]
-        last_sleep_idx = sleep_indices[-1]
-
-        true_sleep_period = sleep_stages[first_sleep_idx : last_sleep_idx + 1]
-
-        waso_total_minutes = 0.0
-        awakening_durations: list[float] = []
-        for block in true_sleep_period:
-            if block.stage == SleepStageType.AWAKE:
-                duration_mins = (block.end_time - block.start_time).total_seconds() / 60.0
-                waso_total_minutes += duration_mins
-                awakening_durations.append(duration_mins)
-
-        return WasoData(
-            total_awake_minutes=waso_total_minutes,
-            awakening_durations=awakening_durations,
-        )
+        awakening_durations = awakenings(sleep_stages)
+        if awakening_durations is None:
+            return None
+        return WasoData(total_awake_minutes=sum(awakening_durations), awakening_durations=awakening_durations)
 
     def get_sleep_score(
         self,
@@ -101,7 +65,7 @@ class SleepScoreService:
     ) -> SleepScoreResult:
         """Calculate a sleep score from raw sleep parameters for a single night.
 
-        If sleep_stages is provided it is used to derive true WASO (strips sleep
+        If sleep_stages holds a sleep stage it is used to derive true WASO (strips sleep
         latency and morning lie-in). Otherwise awake_minutes is used as a fallback
         for interruption scoring.
 
@@ -115,8 +79,8 @@ class SleepScoreService:
                 f" > 0, got {total_sleep_duration_minutes}"
             )
 
-        if sleep_stages:
-            waso = self._parse_wearable_stages_for_interruptions(sleep_stages)
+        waso = self._parse_wearable_stages_for_interruptions(sleep_stages or [])
+        if waso is not None:
             total_awake = waso.total_awake_minutes
             awakening_durations = waso.awakening_durations
         else:
@@ -133,7 +97,6 @@ class SleepScoreService:
             awakening_durations=awakening_durations,
         )
 
-    @handle_exceptions
     def get_sleep_score_for_user(
         self,
         db_session: DbSession,
@@ -148,6 +111,8 @@ class SleepScoreService:
         scoring.
         """
         day_start = datetime(sleep_date.year, sleep_date.month, sleep_date.day)
+        # Sessions sent without an offset are placed in the user's timezone, once per call.
+        fallback_timezone = stored_timezone(db_session, user_id)
 
         # Fetch sessions that started on sleep_date (broader window, post-filter below).
         records, _ = self.event_record_repo.get_records_with_filters(
@@ -166,7 +131,7 @@ class SleepScoreService:
         sessions = [
             (record, detail)
             for record, _ in records
-            if self._apply_zone_offset(record.start_datetime, record.zone_offset).date() == sleep_date
+            if local_datetime(record.start_datetime, record.zone_offset, fallback_timezone).date() == sleep_date
             and (detail := record.sleep_detail) is not None
             and not detail.is_nap
         ]
@@ -205,7 +170,7 @@ class SleepScoreService:
         historical_bedtimes: list[datetime] = []
         for r, _ in hist_records:
             if r.sleep_detail and not r.sleep_detail.is_nap:
-                local_start = self._apply_zone_offset(r.start_datetime, r.zone_offset)
+                local_start = local_datetime(r.start_datetime, r.zone_offset, fallback_timezone)
                 night = local_start.date()
                 if night not in seen_nights:
                     seen_nights.add(night)
@@ -222,7 +187,7 @@ class SleepScoreService:
             deep_minutes=float(detail.sleep_deep_minutes or 0),
             rem_minutes=float(detail.sleep_rem_minutes or 0),
             awake_minutes=float(detail.sleep_awake_minutes or 0),
-            session_start=self._apply_zone_offset(record.start_datetime, record.zone_offset),
+            session_start=local_datetime(record.start_datetime, record.zone_offset, fallback_timezone),
             historical_bedtimes=historical_bedtimes,
             sleep_stages=sleep_stages,
         )
@@ -291,6 +256,8 @@ class SleepScoreService:
             return {}
 
         target_ids = {r_id for r_id, _ in record_wakes}
+        # Sessions sent without an offset are placed in the user's timezone, once per call.
+        fallback_timezone = stored_timezone(db_session, user_id)
         wake_by_id = {r_id: wake_d for r_id, wake_d in record_wakes}
 
         earliest_wake = min(wake_d for _, wake_d in record_wakes)
@@ -323,7 +290,7 @@ class SleepScoreService:
 
         for record, _ in all_records:
             if (detail := record.sleep_detail) is not None and not detail.is_nap:
-                local_start = self._apply_zone_offset(record.start_datetime, record.zone_offset)
+                local_start = local_datetime(record.start_datetime, record.zone_offset, fallback_timezone)
                 all_sessions_asc.append((local_start.date(), record, detail))
                 if record.id in target_ids:
                     target_by_id[record.id] = (record, detail)
@@ -334,7 +301,7 @@ class SleepScoreService:
         skipped: list[tuple[UUID, str, str]] = []  # (record_id, record_id_str, reason)
 
         for r_id, (record, detail) in target_by_id.items():
-            local_start = self._apply_zone_offset(record.start_datetime, record.zone_offset)
+            local_start = local_datetime(record.start_datetime, record.zone_offset, fallback_timezone)
             target_night = local_start.date()
 
             # Historical bedtimes: non-nap sessions before this one within the
@@ -351,7 +318,7 @@ class SleepScoreService:
                 if night not in seen_nights:
                     seen_nights.add(night)
                     historical_bedtimes.append(
-                        self._apply_zone_offset(hist_record.start_datetime, hist_record.zone_offset)
+                        local_datetime(hist_record.start_datetime, hist_record.zone_offset, fallback_timezone)
                     )
                 if len(historical_bedtimes) >= sleep_config.rolling_window_nights:
                     break
@@ -374,10 +341,9 @@ class SleepScoreService:
                 skipped.append((r_id, str(record.id), str(exc)))
 
         if skipped:
-            log_structured(
-                self.logger,
-                "warning",
-                f"Skipped sleep score for {len(skipped)} record(s): invalid session data",
+            logger.warning(
+                "Skipped sleep scores for records with invalid session data",
+                skipped_count=len(skipped),
                 skipped=[{"record_id": rid, "reason": reason} for _, rid, reason in skipped],
             )
 
@@ -403,6 +369,8 @@ class SleepScoreService:
 
         earliest = min(dates)
         latest = max(dates)
+        # Sessions sent without an offset are placed in the user's timezone, once per call.
+        fallback_timezone = stored_timezone(db_session, user_id)
 
         # Extend the window on each side to accommodate UTC timezone offsets and
         # the fact that sleep sessions end in the early morning hours of the next
@@ -432,7 +400,7 @@ class SleepScoreService:
         sessions_by_date: dict[date, tuple[EventRecord, SleepDetails]] = {}
         for record, _ in all_records:
             if (detail := record.sleep_detail) is not None and not detail.is_nap:
-                local_start = self._apply_zone_offset(record.start_datetime, record.zone_offset)
+                local_start = local_datetime(record.start_datetime, record.zone_offset, fallback_timezone)
                 night = local_start.date()
                 existing = sessions_by_date.get(night)
                 if existing is None or (detail.sleep_total_duration_minutes or 0) > (
@@ -456,7 +424,9 @@ class SleepScoreService:
             history_cutoff = sleep_date - timedelta(days=sleep_config.rolling_window_nights + 1)
             prior_nights = all_nights_asc[max(0, i - sleep_config.rolling_window_nights) : i]
             historical_bedtimes = [
-                self._apply_zone_offset(sessions_by_date[n][0].start_datetime, sessions_by_date[n][0].zone_offset)
+                local_datetime(
+                    sessions_by_date[n][0].start_datetime, sessions_by_date[n][0].zone_offset, fallback_timezone
+                )
                 for n in reversed(prior_nights)
                 if n >= history_cutoff
             ]
@@ -471,7 +441,7 @@ class SleepScoreService:
                     deep_minutes=float(detail.sleep_deep_minutes or 0),
                     rem_minutes=float(detail.sleep_rem_minutes or 0),
                     awake_minutes=float(detail.sleep_awake_minutes or 0),
-                    session_start=self._apply_zone_offset(record.start_datetime, record.zone_offset),
+                    session_start=local_datetime(record.start_datetime, record.zone_offset, fallback_timezone),
                     historical_bedtimes=historical_bedtimes,
                     sleep_stages=sleep_stages,
                 )
@@ -479,14 +449,13 @@ class SleepScoreService:
                 skipped.append((sleep_date, str(record.id), str(exc)))
 
         if skipped:
-            log_structured(
-                self.logger,
-                "warning",
-                f"Skipped sleep score for {len(skipped)} date(s): invalid session data",
+            logger.warning(
+                "Skipped sleep scores for dates with invalid session data",
+                skipped_count=len(skipped),
                 skipped=[{"date": str(d), "record_id": rid, "reason": reason} for d, rid, reason in skipped],
             )
 
         return results
 
 
-sleep_score_service = SleepScoreService(log=getLogger(__name__))
+sleep_score_service = SleepScoreService()

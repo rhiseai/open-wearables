@@ -1,10 +1,10 @@
 """Oura Ring 247 Data implementation for sleep, readiness, heart rate, activity, and SpO2."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from itertools import groupby
+from itertools import batched, groupby
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -17,10 +17,12 @@ from app.repositories import EventRecordRepository, UserConnectionRepository
 from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName, SeriesType, daily_total_flag
 from app.schemas.model_crud.activities import (
+    CalendarPeriod,
     EventRecordCreate,
     EventRecordDetailCreate,
     HealthScoreCreate,
     ScoreComponent,
+    SessionValue,
     SleepStage,
     TimeSeriesSampleCreate,
 )
@@ -31,6 +33,7 @@ from app.schemas.providers.oura import (
     OuraSleepJSON,
 )
 from app.schemas.providers.oura.imports import OuraIntervalData, OuraMetJSON, OuraPersonalInfoJSON
+from app.schemas.sync_status import SyncScope
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
 from app.services.providers.api_client import make_authenticated_request
@@ -41,14 +44,26 @@ from app.services.providers.oura.coverage import (
     SLEEP_INTERVAL_SERIES,
     SLEEP_SCALAR_SERIES,
 )
-from app.services.providers.sync_247_result import Sync247Result
+from app.services.providers.sync_247_result import Sync247Result, Sync247Run
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
+from app.utils.context import sync_run_var
 from app.utils.conversion import energy_difference, seconds_to_minutes
-from app.utils.dates import iso_zone_offset, offset_to_iso, parse_iso_datetime, to_rfc3339
-from app.utils.structured_logging import LogContext, log_structured
+from app.utils.dates import iso_zone_offset, offset_of, offset_to_iso, parse_iso_datetime, to_rfc3339
+from app.utils.structured_logging import LogContext, get_logger
+
+logger = get_logger(__name__)
+
+_DAILY_ACTIVITY_ENDPOINT = "/v2/usercollection/daily_activity"
+_HEART_RATE_ENDPOINT = "/v2/usercollection/heartrate"
+# Oura limits a heart-rate request to 30 days. Historical writes use smaller units so
+# the database can commit part of the range before the next page is fetched.
+_HEART_RATE_REQUEST_DAYS = 30
+_HISTORICAL_HEART_RATE_BATCH_SIZE = 10_000
+# An activity day contains up to 1,440 one-minute MET samples, plus the daily totals.
+_HISTORICAL_ACTIVITY_BATCH_SIZE = 7
 
 
 class Oura247Data(Base247DataTemplate):
@@ -86,15 +101,14 @@ class Oura247Data(Base247DataTemplate):
             headers=headers,
         )
 
-    def _paginate(
+    def _iter_pages(
         self,
         db: DbSession,
         user_id: UUID,
         endpoint: str,
         params: dict[str, Any],
-    ) -> list[dict[str, Any]]:
-        """Generic paginator for Oura API endpoints that return {data: [...], next_token: ...}."""
-        all_data: list[dict[str, Any]] = []
+    ) -> Iterator[list[dict[str, Any]]]:
+        """Yield each nonempty provider page and propagate a failed fetch to the caller."""
         next_token: str | None = None
 
         while True:
@@ -113,40 +127,58 @@ class Oura247Data(Base247DataTemplate):
                 )
 
                 data = response.get("data", []) if isinstance(response, dict) else []
-                all_data.extend(data)
-
+                page = data if isinstance(data, list) else list(data)
                 next_token = response.get("next_token") if isinstance(response, dict) else None
-                if not data or not next_token:
-                    break
-
             except Exception as e:
-                log_structured(
-                    self.logger,
-                    "error",
+                logger.error(
                     "Error fetching endpoint",
                     action="oura_api_fetch_error",
                     endpoint=endpoint,
                     error=str(e),
                     user_id=str(user_id),
                 )
-                if all_data:
-                    log_structured(
-                        self.logger,
-                        "warning",
-                        "Returning partial data due to error",
-                        action="oura_api_partial_data",
-                        endpoint=endpoint,
-                        error=str(e),
-                        user_id=str(user_id),
-                    )
-                    break
                 raise
 
+            if not page:
+                return
+            yield page
+            if not next_token:
+                return
+
+    def _paginate(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        endpoint: str,
+        params: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Collect pages for a caller that can use partial data after a failed fetch."""
+        all_data: list[dict[str, Any]] = []
+        try:
+            for page in self._iter_pages(db, user_id, endpoint, params):
+                all_data.extend(page)
+        except Exception as e:
+            if not all_data:
+                raise
+            logger.warning(
+                "Returning partial data due to error",
+                action="oura_api_partial_data",
+                endpoint=endpoint,
+                error=str(e),
+                user_id=str(user_id),
+            )
         return all_data
 
     # -------------------------------------------------------------------------
     # Daily Activity Data - /v2/usercollection/daily_activity
     # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _activity_date_params(start_time: datetime, end_time: datetime) -> dict[str, str]:
+        return {
+            "start_date": start_time.strftime("%Y-%m-%d"),
+            "end_date": end_time.strftime("%Y-%m-%dT23:59:59"),
+        }
 
     def get_activity_samples(
         self,
@@ -156,11 +188,8 @@ class Oura247Data(Base247DataTemplate):
         end_time: datetime,
     ) -> list[dict[str, Any]]:
         """Fetch daily activity data from Oura API."""
-        params = {
-            "start_date": start_time.strftime("%Y-%m-%d"),
-            "end_date": end_time.strftime("%Y-%m-%dT23:59:59"),
-        }
-        return self._paginate(db, user_id, "/v2/usercollection/daily_activity", params)
+        params = self._activity_date_params(start_time, end_time)
+        return self._paginate(db, user_id, _DAILY_ACTIVITY_ENDPOINT, params)
 
     def _normalize_activity_scores(
         self,
@@ -230,7 +259,14 @@ class Oura247Data(Base247DataTemplate):
             except OverflowError:
                 return []
 
-            samples.append({"recorded_at": recorded_at, "value": value, "zone_offset": zone_offset})
+            samples.append(
+                {
+                    "recorded_at": recorded_at,
+                    "value": value,
+                    "zone_offset": zone_offset,
+                    "window_seconds": int(met.interval),
+                }
+            )
 
         return samples
 
@@ -238,7 +274,7 @@ class Oura247Data(Base247DataTemplate):
         self,
         raw_samples: list[dict[str, Any]],
         user_id: UUID,
-    ) -> tuple[dict[str, list[dict[str, Any]]], list[HealthScoreCreate]]:  # ty:ignore[invalid-method-override]
+    ) -> tuple[dict[str, list[dict[str, Any]]], list[HealthScoreCreate]]:  # ty:ignore[incompatible-method-override]
         """Normalize daily activity data into categorized samples and health scores."""
         activity_items = [OuraDailyActivityJSON(**item) for item in raw_samples]
         activity_scores = self._normalize_activity_scores(activity_items, user_id)
@@ -270,17 +306,32 @@ class Oura247Data(Base247DataTemplate):
 
             if activity.steps is not None:
                 result["steps"].append(
-                    {"recorded_at": recorded_at, "value": activity.steps, "zone_offset": activity_zone_offset}
+                    {
+                        "recorded_at": recorded_at,
+                        "value": activity.steps,
+                        "zone_offset": activity_zone_offset,
+                        "day": activity.day,
+                    }
                 )
             if activity.active_calories is not None:
                 result["energy"].append(
-                    {"recorded_at": recorded_at, "value": activity.active_calories, "zone_offset": activity_zone_offset}
+                    {
+                        "recorded_at": recorded_at,
+                        "value": activity.active_calories,
+                        "zone_offset": activity_zone_offset,
+                        "day": activity.day,
+                    }
                 )
             # total_calories includes BMR; active_calories doesn't
             basal = energy_difference(activity.total_calories, activity.active_calories)
             if basal is not None:
                 result["basal_energy"].append(
-                    {"recorded_at": recorded_at, "value": basal, "zone_offset": activity_zone_offset}
+                    {
+                        "recorded_at": recorded_at,
+                        "value": basal,
+                        "zone_offset": activity_zone_offset,
+                        "day": activity.day,
+                    }
                 )
             if activity.equivalent_walking_distance is not None:
                 result["distance"].append(
@@ -288,6 +339,7 @@ class Oura247Data(Base247DataTemplate):
                         "recorded_at": recorded_at,
                         "value": activity.equivalent_walking_distance,
                         "zone_offset": activity_zone_offset,
+                        "day": activity.day,
                     }
                 )
             minutes_by_series = {
@@ -299,7 +351,12 @@ class Oura247Data(Base247DataTemplate):
             for key, minutes in minutes_by_series.items():
                 if minutes is not None:
                     result[key].append(
-                        {"recorded_at": recorded_at, "value": minutes, "zone_offset": activity_zone_offset}
+                        {
+                            "recorded_at": recorded_at,
+                            "value": minutes,
+                            "zone_offset": activity_zone_offset,
+                            "day": activity.day,
+                        }
                     )
             result["met"].extend(self._expand_met_series(activity.met, activity.class_5_min))
 
@@ -312,7 +369,7 @@ class Oura247Data(Base247DataTemplate):
         normalized: tuple[dict[str, list[dict[str, Any]]], list[HealthScoreCreate]],
         log_ctx: LogContext | None = None,
     ) -> WriteCounts:
-        """Save daily activity data as DataPointSeries and health scores."""
+        """Save daily activity data as SeriesSample and health scores."""
         provider_user_id, trace_id = log_ctx or LogContext()
         activity_samples, health_scores = normalized
         samples: list[TimeSeriesSampleCreate] = []
@@ -326,15 +383,17 @@ class Oura247Data(Base247DataTemplate):
                             source=self.provider_name,
                             recorded_at=item["recorded_at"],
                             zone_offset=item.get("zone_offset"),
+                            window_seconds=item.get("window_seconds"),
                             value=Decimal(str(item["value"])),
                             series_type=series_type,
                             is_daily_total=daily_total_flag(series_type, is_daily=True),
+                            period=CalendarPeriod.of_date(item["day"], item.get("zone_offset"))
+                            if item.get("day")
+                            else None,
                         )
                     )
                 except Exception as e:
-                    log_structured(
-                        self.logger,
-                        "warning",
+                    logger.warning(
                         "Failed to save activity metric",
                         action="oura_activity_save_error",
                         metric=key,
@@ -402,7 +461,7 @@ class Oura247Data(Base247DataTemplate):
         normalized: list[tuple[datetime, float]],
         log_ctx: LogContext | None = None,
     ) -> WriteCounts:
-        """Save daily cardiovascular age data as DataPointSeries."""
+        """Save daily cardiovascular age data as SeriesSample."""
         provider_user_id, trace_id = log_ctx or LogContext()
         samples: list[TimeSeriesSampleCreate] = []
 
@@ -416,12 +475,11 @@ class Oura247Data(Base247DataTemplate):
                         recorded_at=recorded_at,
                         value=Decimal(str(value)),
                         series_type=SeriesType.cardiovascular_age,
+                        period=CalendarPeriod.of_date(recorded_at.date()),
                     )
                 )
             except Exception as e:
-                log_structured(
-                    self.logger,
-                    "warning",
+                logger.warning(
                     "Failed to save cardiovascular age data",
                     action="oura_cardiovascular_age_save_error",
                     error=str(e),
@@ -525,6 +583,8 @@ class Oura247Data(Base247DataTemplate):
                     "user_id": user_id,
                     "provider": self.provider_name,
                     "timestamp": timestamp,
+                    "day": readiness.day,
+                    "zone_offset": offset_of(timestamp),
                     "recovery_score": readiness.score,
                     "temperature_deviation": readiness.temperature_deviation,
                     "temperature_trend_deviation": readiness.temperature_trend_deviation,
@@ -540,7 +600,7 @@ class Oura247Data(Base247DataTemplate):
         normalized: tuple[list[dict[str, Any]], list[HealthScoreCreate]],
         log_ctx: LogContext | None = None,
     ) -> WriteCounts:
-        """Save normalized readiness data as DataPointSeries and health scores."""
+        """Save normalized readiness data as SeriesSample and health scores."""
         provider_user_id, trace_id = log_ctx or LogContext()
         recovery_metrics, health_scores = normalized
 
@@ -563,12 +623,13 @@ class Oura247Data(Base247DataTemplate):
                                 recorded_at=timestamp,
                                 value=Decimal(str(value)),
                                 series_type=series_type,
+                                period=CalendarPeriod.of_date(day, normalized_readiness.get("zone_offset"))
+                                if (day := normalized_readiness.get("day"))
+                                else None,
                             )
                         )
                     except Exception as e:
-                        log_structured(
-                            self.logger,
-                            "warning",
+                        logger.warning(
                             "Failed to save readiness metric",
                             action="oura_readiness_save_error",
                             field=field_name,
@@ -644,10 +705,10 @@ class Oura247Data(Base247DataTemplate):
 
             # Oura provides durations in seconds
             duration_seconds = sleep.time_in_bed or 0
-            deep_seconds = sleep.deep_sleep_duration or 0
-            light_seconds = sleep.light_sleep_duration or 0
-            rem_seconds = sleep.rem_sleep_duration or 0
-            awake_seconds = sleep.awake_time or 0
+            deep_seconds = sleep.deep_sleep_duration
+            light_seconds = sleep.light_sleep_duration
+            rem_seconds = sleep.rem_sleep_duration
+            awake_seconds = sleep.awake_time
 
             # If duration is 0 but we have start/end, calculate
             if duration_seconds == 0 and start_time and end_time:
@@ -728,9 +789,7 @@ class Oura247Data(Base247DataTemplate):
                     end_dt = end_time
 
             if not start_dt or not end_dt:
-                log_structured(
-                    self.logger,
-                    "warning",
+                logger.warning(
                     "Skipping sleep record: missing start/end time",
                     action="oura_sleep_skip",
                     sleep_id=str(sleep_id),
@@ -762,35 +821,36 @@ class Oura247Data(Base247DataTemplate):
             )
 
             stages = normalized_sleep.get("stages", {})
-            total_sleep_seconds = (
-                stages.get("deep_seconds", 0) + stages.get("light_seconds", 0) + stages.get("rem_seconds", 0)
-            )
-            total_sleep_minutes = total_sleep_seconds // 60
+            deep_seconds = stages.get("deep_seconds")
+            light_seconds = stages.get("light_seconds")
+            rem_seconds = stages.get("rem_seconds")
             time_in_bed_minutes = normalized_sleep.get("duration_seconds", 0) // 60
 
             detail = EventRecordDetailCreate(
                 record_id=sleep_id,
-                sleep_total_duration_minutes=total_sleep_minutes,
+                sleep_total_duration_minutes=seconds_to_minutes(deep_seconds, light_seconds, rem_seconds),
                 sleep_time_in_bed_minutes=time_in_bed_minutes,
                 sleep_efficiency_score=Decimal(str(normalized_sleep.get("efficiency_percent", 0)))
                 if normalized_sleep.get("efficiency_percent") is not None
                 else None,
-                sleep_deep_minutes=stages.get("deep_seconds", 0) // 60,
-                sleep_light_minutes=stages.get("light_seconds", 0) // 60,
-                sleep_rem_minutes=stages.get("rem_seconds", 0) // 60,
-                sleep_awake_minutes=stages.get("awake_seconds", 0) // 60,
+                sleep_deep_minutes=seconds_to_minutes(deep_seconds),
+                sleep_light_minutes=seconds_to_minutes(light_seconds),
+                sleep_rem_minutes=seconds_to_minutes(rem_seconds),
+                sleep_awake_minutes=seconds_to_minutes(stages.get("awake_seconds")),
                 is_nap=normalized_sleep.get("is_nap", False),
                 sleep_stages=normalized_sleep.get("stage_timestamps", []),
             )
 
+            sleep_record_id = None
             try:
-                event_record_service.create_or_merge_sleep(db, user_id, record, detail, settings.sleep_end_gap_minutes)
+                stored = event_record_service.create_or_merge_sleep(
+                    db, user_id, record, detail, settings.sleep_end_gap_minutes
+                )
+                sleep_record_id = stored.id
                 count += 1
             except Exception as e:
                 db.rollback()
-                log_structured(
-                    self.logger,
-                    "error",
+                logger.error(
                     "Error saving sleep record",
                     action="oura_sleep_save_error",
                     sleep_id=str(sleep_id),
@@ -832,9 +892,7 @@ class Oura247Data(Base247DataTemplate):
                         timeseries_service.bulk_create_samples(db, samples)
                         db.commit()
                 except Exception as e:
-                    log_structured(
-                        self.logger,
-                        "warning",
+                    logger.warning(
                         "Failed to save interval timeseries",
                         action=action,
                         sleep_id=str(sleep_id),
@@ -861,16 +919,16 @@ class Oura247Data(Base247DataTemplate):
                                     zone_offset=zone_offset,
                                     value=Decimal(str(scalar_value)),
                                     series_type=series_type,
+                                    session=SessionValue(record_id=sleep_record_id) if sleep_record_id else None,
                                 )
                             ],
                         )
                         db.commit()
                     except Exception as e:
-                        log_structured(
-                            self.logger,
-                            "warning",
-                            f"Failed to save {series_type.value}",
+                        logger.warning(
+                            "Failed to save sleep scalar series",
                             action=f"oura_{series_type.value}_save_error",
+                            series_type=series_type.value,
                             sleep_id=str(sleep_id),
                             error=str(e),
                             user_id=str(user_id),
@@ -923,9 +981,7 @@ class Oura247Data(Base247DataTemplate):
             db.commit()
         except Exception as e:
             db.rollback()
-            log_structured(
-                self.logger,
-                "error",
+            logger.error(
                 "Failed to persist resting_heart_rate from sleep",
                 action="oura_resting_heart_rate_save_error",
                 sleep_id=str(normalized_sleep.get("id")),
@@ -1039,7 +1095,7 @@ class Oura247Data(Base247DataTemplate):
         raw_data: list[dict[str, Any]],
         log_ctx: LogContext | None = None,
     ) -> WriteCounts:
-        """Save SpO2 data as DataPointSeries."""
+        """Save SpO2 data as SeriesSample."""
         provider_user_id, trace_id = log_ctx or LogContext()
         samples: list[TimeSeriesSampleCreate] = []
         for item in raw_data:
@@ -1064,12 +1120,11 @@ class Oura247Data(Base247DataTemplate):
                             recorded_at=recorded_at,
                             value=Decimal(str(avg_spo2)),
                             series_type=SeriesType.oxygen_saturation,
+                            period=CalendarPeriod.of_date(day),
                         )
                     )
                 except Exception as e:
-                    log_structured(
-                        self.logger,
-                        "warning",
+                    logger.warning(
                         "Failed to save SpO2 data",
                         action="oura_spo2_save_error",
                         error=str(e),
@@ -1089,12 +1144,11 @@ class Oura247Data(Base247DataTemplate):
                             recorded_at=recorded_at,
                             value=Decimal(str(bdi)),
                             series_type=SeriesType.breathing_disturbance_index,
+                            period=CalendarPeriod.of_date(day),
                         )
                     )
                 except Exception as e:
-                    log_structured(
-                        self.logger,
-                        "warning",
+                    logger.warning(
                         "Failed to save breathing disturbance index",
                         action="oura_bdi_save_error",
                         error=str(e),
@@ -1113,6 +1167,15 @@ class Oura247Data(Base247DataTemplate):
     # Heart Rate Data
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def _heart_rate_request_windows(start_time: datetime, end_time: datetime) -> Iterator[dict[str, str]]:
+        chunk_start = start_time.astimezone(timezone.utc)
+        end_utc = end_time.astimezone(timezone.utc)
+        while chunk_start < end_utc:
+            chunk_end = min(chunk_start + timedelta(days=_HEART_RATE_REQUEST_DAYS), end_utc)
+            yield {"start_datetime": to_rfc3339(chunk_start), "end_datetime": to_rfc3339(chunk_end)}
+            chunk_start = chunk_end
+
     def get_heart_rate_data(
         self,
         db: DbSession,
@@ -1124,19 +1187,16 @@ class Oura247Data(Base247DataTemplate):
 
         Oura limits the timerange to 30 days per request; chunk accordingly.
         """
-        _CHUNK_DAYS = 30  # noqa: N806
         results: list[dict[str, Any]] = []
-        chunk_start = start_time.astimezone(timezone.utc)
-        end_utc = end_time.astimezone(timezone.utc)
-        while chunk_start < end_utc:
-            chunk_end = min(chunk_start + timedelta(days=_CHUNK_DAYS), end_utc)
-            params = {
-                "start_datetime": to_rfc3339(chunk_start),
-                "end_datetime": to_rfc3339(chunk_end),
-            }
-            results.extend(self._paginate(db, user_id, "/v2/usercollection/heartrate", params))
-            chunk_start = chunk_end
+        for params in self._heart_rate_request_windows(start_time, end_time):
+            results.extend(self._paginate(db, user_id, _HEART_RATE_ENDPOINT, params))
         return results
+
+    def _iter_heart_rate_pages(
+        self, db: DbSession, user_id: UUID, start_time: datetime, end_time: datetime
+    ) -> Iterator[list[dict[str, Any]]]:
+        for params in self._heart_rate_request_windows(start_time, end_time):
+            yield from self._iter_pages(db, user_id, _HEART_RATE_ENDPOINT, params)
 
     def save_heart_rate_data(
         self,
@@ -1144,7 +1204,7 @@ class Oura247Data(Base247DataTemplate):
         user_id: UUID,
         raw_data: list[dict[str, Any]],
     ) -> WriteCounts:
-        """Save heart rate samples as DataPointSeries."""
+        """Save heart rate samples as SeriesSample."""
         samples: list[TimeSeriesSampleCreate] = []
         for item in raw_data:
             bpm = item.get("bpm")
@@ -1165,9 +1225,7 @@ class Oura247Data(Base247DataTemplate):
                     )
                 )
             except Exception as e:
-                log_structured(
-                    self.logger,
-                    "warning",
+                logger.warning(
                     "Failed to save HR sample",
                     action="oura_hr_save_error",
                     error=str(e),
@@ -1205,9 +1263,7 @@ class Oura247Data(Base247DataTemplate):
                 "height": personal_info.height,
             }
         except Exception as e:
-            log_structured(
-                self.logger,
-                "warning",
+            logger.warning(
                 "Failed to normalize personal info",
                 action="oura_personal_info_normalization_error",
                 error=str(e),
@@ -1221,7 +1277,7 @@ class Oura247Data(Base247DataTemplate):
         user_id: UUID,
         raw_data: dict[str, Any],
     ) -> WriteCounts:
-        """Save personal info (weight, height) as DataPointSeries.
+        """Save personal info (weight, height) as SeriesSample.
 
         Only saves when the value has changed from the most recent stored entry.
         """
@@ -1297,7 +1353,7 @@ class Oura247Data(Base247DataTemplate):
         raw_data: list[dict[str, Any]],
         log_ctx: LogContext | None = None,
     ) -> WriteCounts:
-        """Save Vo2 data as DataPointSeries."""
+        """Save Vo2 data as SeriesSample."""
         provider_user_id, trace_id = log_ctx or LogContext()
         samples: list[TimeSeriesSampleCreate] = []
         for item in raw_data:
@@ -1316,12 +1372,11 @@ class Oura247Data(Base247DataTemplate):
                         recorded_at=recorded_at,
                         value=Decimal(str(vo2_max)),
                         series_type=SeriesType.vo2_max,
+                        period=CalendarPeriod.of_date(item["day"], offset_of(recorded_at)) if item.get("day") else None,
                     )
                 )
             except Exception as e:
-                log_structured(
-                    self.logger,
-                    "warning",
+                logger.warning(
                     "Failed to save Vo2 data",
                     action="oura_vo2_save_error",
                     error=str(e),
@@ -1339,6 +1394,26 @@ class Oura247Data(Base247DataTemplate):
     # -------------------------------------------------------------------------
     # Combined Load
     # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _save_historical_batches(
+        run: Sync247Run,
+        data_type: str,
+        pages: Iterator[list[dict[str, Any]]],
+        batch_size: int,
+        save: Callable[[list[dict[str, Any]]], WriteCounts],
+    ) -> None:
+        batches = (list(batch) for page in pages for batch in batched(page, batch_size))
+        while True:
+            # The saver commits before returning. Keep those counts if advancing the iterator
+            # or saving a later batch fails, and leave the rest of this type for a retry.
+            with run.step(data_type, accumulate=True) as step:
+                batch = next(batches, None)
+                if batch is None:
+                    return
+                step.record(save(batch))
+            if data_type in run.result.failures:
+                return
 
     def load_and_save_all(
         self,
@@ -1359,12 +1434,14 @@ class Oura247Data(Base247DataTemplate):
         """
         start_time, end_time = self.resolve_window(start_time, end_time)
 
+        def save_activity(raw: list[dict[str, Any]]) -> WriteCounts:
+            return self.save_activity_data(db, user_id, self.normalize_activity_samples(raw, user_id))
+
+        def save_heart_rate(raw: list[dict[str, Any]]) -> WriteCounts:
+            return self.save_heart_rate_data(db, user_id, raw)
+
         tasks: dict[str, Callable[[], WriteCounts | int]] = {
-            "activity": lambda: self.save_activity_data(
-                db,
-                user_id,
-                self.normalize_activity_samples(self.get_activity_samples(db, user_id, start_time, end_time), user_id),
-            ),
+            "activity": lambda: save_activity(self.get_activity_samples(db, user_id, start_time, end_time)),
             "cardiovascular_age": lambda: self.save_cardiovascular_age_data(
                 db,
                 user_id,
@@ -1388,15 +1465,29 @@ class Oura247Data(Base247DataTemplate):
                 ),
             ),
             "spo2": lambda: self.save_spo2_data(db, user_id, self.get_spo2_data(db, user_id, start_time, end_time)),
-            "heart_rate": lambda: self.save_heart_rate_data(
-                db, user_id, self.get_heart_rate_data(db, user_id, start_time, end_time)
-            ),
+            "heart_rate": lambda: save_heart_rate(self.get_heart_rate_data(db, user_id, start_time, end_time)),
             "personal_info": lambda: self.save_personal_info(db, user_id, self.get_personal_info(db, user_id)),
             "vo2_max": lambda: self.save_vo2_data(db, user_id, self.get_vo2_data(db, user_id, start_time, end_time)),
         }
 
         run = self.sync_run(db, user_id)
+        sync = sync_run_var.get()
+        historical = sync is not None and sync.scope == SyncScope.HISTORICAL
         for data_type, fn in tasks.items():
+            if historical and data_type == "activity":
+                activity_pages = self._iter_pages(
+                    db, user_id, _DAILY_ACTIVITY_ENDPOINT, self._activity_date_params(start_time, end_time)
+                )
+                self._save_historical_batches(
+                    run, data_type, activity_pages, _HISTORICAL_ACTIVITY_BATCH_SIZE, save_activity
+                )
+                continue
+            if historical and data_type == "heart_rate":
+                heart_rate_pages = self._iter_heart_rate_pages(db, user_id, start_time, end_time)
+                self._save_historical_batches(
+                    run, data_type, heart_rate_pages, _HISTORICAL_HEART_RATE_BATCH_SIZE, save_heart_rate
+                )
+                continue
             with run.step(data_type) as step:
                 step.record(fn())
 

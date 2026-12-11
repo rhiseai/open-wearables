@@ -1,17 +1,18 @@
 import re
 from contextlib import suppress
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Annotated
+from typing import Annotated, overload
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Query
-from pydantic import BeforeValidator, Field
+from pydantic import AfterValidator, BeforeValidator, Field
 
 from app.utils.exceptions import DatetimeParseError
 
 _DATE_PARAM_DESCRIPTION = (
     "ISO 8601 datetime (e.g. `2023-11-07T05:31:56Z`) or Unix timestamp in seconds. "
     "Date-only strings (e.g. `2023-11-07`) are also accepted and cover the whole day, "
-    "so a date-only range includes both boundary days."
+    "so a date-only range includes both boundary days. A value without an offset is read as UTC."
 )
 
 _DATE_ONLY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -45,8 +46,55 @@ ZoneOffset = Annotated[
 ]
 
 
+def _iana_timezone(name: str | None) -> str | None:
+    if name is None:
+        return None
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise ValueError(f"Unknown IANA time zone: '{name}'") from error
+    return name
+
+
+# The user's stored timezone, set on the user (POST /users, PATCH /users/{user_id}).
+UserTimezone = Annotated[
+    str | None,
+    Field(
+        None,
+        description=(
+            "IANA time zone of the user, e.g. `Asia/Dubai`. Rows that carry no UTC offset of their own "
+            "(most Apple Health samples) are placed on their local day in this zone, at the offset it had "
+            "at that moment; without it they fall on their UTC day. Rows with their own offset keep it. "
+            "A `timezone` query parameter of a read takes precedence for that read."
+        ),
+        examples=["Asia/Dubai"],
+        max_length=64,
+    ),
+    AfterValidator(_iana_timezone),
+]
+
+FallbackTimezoneQueryParam = Annotated[
+    str | None,
+    Query(
+        description=(
+            "IANA time zone of the user, e.g. `America/New_York`. Rows that carry no UTC offset "
+            "of their own (most Apple Health samples) are placed on their local day in this zone; "
+            "without it, in the user's stored `timezone`, else on their UTC day. Rows with their own "
+            "offset keep it."
+        ),
+        examples=["America/New_York"],
+        max_length=64,
+    ),
+    AfterValidator(_iana_timezone),
+]
+
+
 def parse_query_datetime(dt_str: str) -> datetime:
-    """Parse datetime from ISO string or Unix timestamp (seconds).
+    """Parse datetime from ISO string or Unix timestamp (seconds), always timezone-aware.
+
+    An ISO value without an offset, date-only included, is read as UTC, the way the
+    `timestamptz` columns already compare it; an explicit offset is kept. A naive bound
+    would raise against the aware timestamps and cursors it is compared with.
 
     Raises:
         DatetimeParseError: If the string is not a valid ISO 8601 datetime or Unix timestamp.
@@ -61,19 +109,20 @@ def parse_query_datetime(dt_str: str) -> datetime:
         pass
 
     try:
-        return datetime.fromisoformat(dt_str)
+        parsed = datetime.fromisoformat(dt_str)
     except ValueError:
         raise DatetimeParseError(dt_str)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def parse_query_end_datetime(dt_str: str) -> datetime:
-    """Parse an end-of-range bound. A date-only string spans that whole day.
+    """Parse an end-of-range bound. A date-only string spans that whole (UTC) day.
 
     Bounds are compared with `<`, so a date-only end resolves to the start of the next day.
     """
     if _DATE_ONLY_RE.fullmatch(dt_str):
         with suppress(ValueError, OverflowError):
-            return datetime.combine(date.fromisoformat(dt_str) + timedelta(days=1), time.min)
+            return datetime.combine(date.fromisoformat(dt_str) + timedelta(days=1), time.min, tzinfo=timezone.utc)
     return parse_query_datetime(dt_str)
 
 
@@ -148,6 +197,10 @@ def align_tz_awareness(start: datetime | None, end: datetime | None) -> tuple[da
     return start, end
 
 
+@overload
+def as_utc(moment: datetime) -> datetime: ...
+@overload
+def as_utc(moment: None) -> None: ...
 def as_utc(moment: datetime | None) -> datetime | None:
     """Return the same instant as a UTC-aware datetime; a naive input is read as UTC."""
     if moment is None:
@@ -174,6 +227,34 @@ def offset_to_iso(offset_seconds: int | None) -> str | None:
     return f"{sign}{hours:02d}:{minutes:02d}"
 
 
+def iso_to_timezone(offset: str) -> timezone:
+    """Convert an ISO 8601 offset to a fixed timezone (e.g. '-05:30' -> UTC-05:30)."""
+    sign = -1 if offset.startswith("-") else 1
+    hours, minutes = offset[1:].split(":")
+    return timezone(sign * timedelta(hours=int(hours), minutes=int(minutes)))
+
+
+def local_datetime(dt: datetime, zone_offset: str | None, fallback_timezone: str | None = None) -> datetime:
+    """An instant on the local clock, by the rule app.repositories.local_day applies in SQL: the row's own offset,
+    else ``fallback_timezone`` (the user's IANA timezone) at that instant, else UTC. A naive ``dt`` is UTC."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if zone_offset is not None:
+        return dt.astimezone(iso_to_timezone(zone_offset))
+    return dt.astimezone(ZoneInfo(fallback_timezone) if fallback_timezone else timezone.utc)
+
+
+def local_date(dt: datetime, zone_offset: str | None, fallback_timezone: str | None = None) -> date:
+    """The calendar day of an instant, by the rule of ``local_datetime``."""
+    return local_datetime(dt, zone_offset, fallback_timezone).date()
+
+
+def offset_of(dt: datetime) -> str | None:
+    """The ISO 8601 offset of an aware datetime, None for a naive one."""
+    offset = dt.utcoffset()
+    return None if offset is None else offset_to_iso(int(offset.total_seconds()))
+
+
 def iso_zone_offset(*candidates: str | datetime | None) -> str | None:
     """Return ISO offset (e.g. ``'+03:00'``) from the first tz-aware candidate.
 
@@ -181,13 +262,14 @@ def iso_zone_offset(*candidates: str | datetime | None) -> str | None:
     Naive strings / datetimes return ``None`` when no later candidate matches.
     """
     for raw in candidates:
-        if raw is None:
-            continue
         dt = parse_iso_datetime(raw) if isinstance(raw, str) else raw
-        if dt is None or dt.tzinfo is None:
-            continue
-        offset = dt.utcoffset()
-        if offset is None:
-            continue
-        return offset_to_iso(int(offset.total_seconds()))
+        if dt is not None and (offset := offset_of(dt)) is not None:
+            return offset
     return None
+
+
+def window_seconds(start: datetime | None, end: datetime | None) -> int | None:
+    """Width of a value reported over [start, end); None for an instant, a span under a second or a missing end."""
+    if start is None or end is None or end <= start:
+        return None
+    return int((end - start).total_seconds()) or None

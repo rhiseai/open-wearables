@@ -5,7 +5,7 @@ from sqlalchemy import Index, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import BaseDbModel
-from app.mappings import PrimaryKey, Unique, email, str_100, str_255
+from app.mappings import PrimaryKey, Unique, email, str_64, str_100, str_255
 
 
 class User(BaseDbModel):
@@ -20,6 +20,10 @@ class User(BaseDbModel):
     email: Mapped[email | None]
 
     external_user_id: Mapped[Unique[str_255] | None]
+
+    # IANA timezone (``Asia/Dubai``): the local day of a row sent without a UTC offset of its own
+    # (app.repositories.local_day). Never copied into the rows.
+    timezone: Mapped[str_64 | None]
 
     # Synthetic user created by the seed data generator
     is_seed: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
