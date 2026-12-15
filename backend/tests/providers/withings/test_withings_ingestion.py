@@ -9,17 +9,19 @@ import pytest
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
-from app.constants.withings_requests import ACTIVITY
+from app.constants.withings_requests import ACTIVITY, MEASURES
 from app.repositories.event_record_repository import EventRecordRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums import SeriesType
 from app.schemas.enums.workout_types import WorkoutType
 from app.schemas.model_crud.activities import CalendarPeriod, SessionValue
 from app.schemas.providers.withings import WithingsWorkout
+from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.services.providers.withings.data_247 import Withings247Data
 from app.services.providers.withings.handlers.rpc_client import PaginatedResult, WithingsAPIError, withings_api_error
 from app.services.providers.withings.oauth import WithingsOAuth
 from app.services.providers.withings.workouts import WithingsWorkouts
+from app.utils.context import sync_run_context
 
 
 def _data_247() -> Withings247Data:
@@ -84,6 +86,59 @@ def test_a_malformed_measure_group_does_not_drop_the_batch() -> None:
     samples = _data_247().normalize_measures(groups, uuid4())
 
     assert [sample.value for sample in samples] == [Decimal("75.00")]
+
+
+def test_a_weigh_in_the_scale_could_not_attribute_is_left_out() -> None:
+    def weigh_in(grpid: int, value: int, **fields: int) -> dict:
+        return {
+            "grpid": grpid,
+            "date": 1_700_000_000 + grpid,
+            "measures": [{"value": value, "type": 1, "unit": -2}, {"value": 200, "type": 6, "unit": -1}],
+            **fields,
+        }
+
+    groups = [
+        weigh_in(1, 7500, attrib=0),
+        weigh_in(2, 5200, attrib=1),  # may be another person's
+        weigh_in(3, 7510, attrib=2),
+        weigh_in(4, 7520, attrib=8),
+        weigh_in(5, 7530),
+    ]
+
+    samples = _data_247().normalize_measures(groups, uuid4())
+
+    assert {sample.external_id for sample in samples} == {"1", "3", "4", "5"}
+
+
+@pytest.mark.parametrize(
+    ("scope", "window"),
+    [
+        # A weigh-in claimed after the last sync keeps its old date: only lastupdate returns it.
+        (SyncScope.LIVE, {"lastupdate": 1_772_323_200}),
+        (SyncScope.HISTORICAL, {"startdate": 1_772_323_200, "enddate": 1_772_496_000}),
+    ],
+)
+def test_a_live_pull_asks_for_the_measures_changed_since_the_last_sync(
+    mocker: MockerFixture, scope: SyncScope, window: dict[str, int]
+) -> None:
+    mocker.patch("app.services.providers.withings.data_247.paginate_mapping", autospec=True, return_value={})
+    mock_paginate = mocker.patch("app.services.providers.withings.data_247.paginate", autospec=True)
+    mock_paginate.return_value = PaginatedResult(rows=[], envelope={})
+    data_247 = _data_247()
+    data_247._active_connection_id = create_autospec(data_247._active_connection_id, return_value=None)
+
+    with sync_run_context(SyncRunContext(run_id="pull", source=SyncSource.PULL, scope=scope)):
+        data_247.load_and_save_all(
+            MagicMock(spec=Session),
+            uuid4(),
+            datetime(2026, 3, 1, tzinfo=timezone.utc),
+            datetime(2026, 3, 3, tzinfo=timezone.utc),
+        )
+
+    [params] = [
+        call.kwargs["params"] for call in mock_paginate.call_args_list if call.kwargs["action"] == MEASURES.action
+    ]
+    assert {key: params[key] for key in ("lastupdate", "startdate", "enddate") if key in params} == window
 
 
 # ---------------------------- daily activity ----------------------------
