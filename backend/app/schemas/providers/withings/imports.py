@@ -31,7 +31,8 @@ class WithingsMeasureGroup(BaseModel):
     timezone: str | None = None
     measures: list[WithingsMeasure] = []
     grpid: int | None = None
-    # attrib 0/8 = device-captured & unambiguous, 2/4 = manual entry (see spec table).
+    # attrib 0/8 = device-captured & unambiguous, 1 = device-captured but it may be another
+    # user's of the same device, 2/4 = manual entry (see spec table).
     attrib: int | None = None
     category: int | None = None
     deviceid: str | None = None

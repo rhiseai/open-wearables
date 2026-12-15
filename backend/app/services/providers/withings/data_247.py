@@ -34,6 +34,7 @@ from app.schemas.providers.withings import (
     WithingsSleepSummary,
 )
 from app.schemas.providers.withings.imports import WithingsSleepSeriesEntry
+from app.schemas.sync_status import SyncScope
 from app.services.event_record_service import event_record_service
 from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
@@ -54,6 +55,7 @@ from app.services.providers.withings.handlers.rpc_client import (
 )
 from app.services.providers.withings.handlers.timezone import local_day_start, zone_offset_at
 from app.services.timeseries_service import timeseries_service
+from app.utils.context import sync_run_var
 from app.utils.structured_logging import get_logger, is_expected_error
 
 logger = get_logger(__name__)
@@ -90,6 +92,10 @@ _RELAYED_MODEL_ID_FLOOR = 1000
 
 # Withings documents brand=18 as an externally sourced activity row and brand=1 as its own.
 _EXTERNAL_BRAND = 18
+
+# A shared scale could not tell who stood on it. Withings keeps the group in the account
+# owner's list under this attrib until someone claims it, so it may be another person's.
+_AMBIGUOUS_ATTRIB = 1
 
 # Every mapped meastype is requested in one getmeas call. Derived from the
 # coverage map, so it lives here rather than with the request definitions.
@@ -140,7 +146,10 @@ class Withings247Data(Base247DataTemplate):
         *,
         default_timezone: str | None = None,
     ) -> list[TimeSeriesSampleCreate]:
-        """Normalize measure groups, preferring each group timezone over the response timezone."""
+        """Normalize measure groups, preferring each group timezone over the response timezone.
+
+        A group Withings could not attribute to this user is left out.
+        """
         samples: list[TimeSeriesSampleCreate] = []
         for group in groups:
             # Tolerate a malformed group without dropping the rest of the batch.
@@ -153,6 +162,14 @@ class Withings247Data(Base247DataTemplate):
                     action="measure_group_validation_failed",
                     user_id=str(user_id),
                     error=str(e),
+                )
+                continue
+            if parsed.attrib == _AMBIGUOUS_ATTRIB:
+                logger.debug(
+                    "Skipping Withings measure group not attributed to the user",
+                    provider=self.provider_name,
+                    user_id=str(user_id),
+                    grpid=parsed.grpid,
                 )
                 continue
             samples.extend(self._normalize_measure_group(parsed, user_id, user_connection_id, default_timezone))
@@ -199,6 +216,18 @@ class Withings247Data(Base247DataTemplate):
         return samples
 
     def save_measures(self, db: DbSession, user_id: UUID, start: datetime, end: datetime) -> int:
+        """Save the groups measured in the window."""
+        return self._save_measures(db, user_id, {"startdate": int(start.timestamp()), "enddate": int(end.timestamp())})
+
+    def save_changed_measures(self, db: DbSession, user_id: UUID, since: datetime) -> int:
+        """Save the groups created or changed since, whenever they were measured.
+
+        A weigh-in claimed days later keeps its original date, so a window over measurement
+        dates that starts at the last sync never returns it.
+        """
+        return self._save_measures(db, user_id, {"lastupdate": int(since.timestamp())})
+
+    def _save_measures(self, db: DbSession, user_id: UUID, window: dict[str, int]) -> int:
         user_connection_id = self._active_connection_id(db, user_id)
         page = paginate(
             db=db,
@@ -210,8 +239,7 @@ class Withings247Data(Base247DataTemplate):
             params={
                 "meastypes": _REQUESTED_MEASTYPES,
                 "category": 1,
-                "startdate": int(start.timestamp()),
-                "enddate": int(end.timestamp()),
+                **window,
             },
             list_key=MEASURES.list_key,
         )
@@ -841,7 +869,12 @@ class Withings247Data(Base247DataTemplate):
 
         # Each save_* commits its own rows.
         with run.step("measures", capture=True) as step:
-            step.record(self.save_measures(db, user_id, start_time, end_time))
+            # A live pull resumes from the last sync, so it asks for what changed since.
+            sync = sync_run_var.get()
+            if sync is not None and sync.scope == SyncScope.LIVE:
+                step.record(self.save_changed_measures(db, user_id, start_time))
+            else:
+                step.record(self.save_measures(db, user_id, start_time, end_time))
 
         with run.step("activity", capture=True) as step:
             step.record(self.save_activity(db, user_id, start_time, end_time, fetch_activity_rows()))
