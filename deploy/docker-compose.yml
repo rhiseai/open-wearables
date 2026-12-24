@@ -189,21 +189,19 @@ services:
       - DB_USER=${OW_DB_USER:-open-wearables}
       - DB_PASSWORD=${OW_DB_PASSWORD}
       - REDIS_HOST=redis
-    # Probe the worker by asking celery to ping its own nodes. This only
-    # succeeds once they have registered with the broker, so it is a true
-    # readiness signal for zero-downtime rolling restarts.
-    #
-    # ``worker.sh`` starts three named nodes, io@%h, webhook@%h and cpu@%h, so
-    # there is no ``celery@%h`` to ping any more — the default name disappeared
-    # the moment the script passed ``-n``. All must answer: a container running
-    # only part of them is not ready, and counting pongs is what distinguishes
-    # that from "something answered", since ``inspect ping`` succeeds on a
-    # partial reply.
+    # Healthy while all three nodes ``worker.sh`` starts (io@%h, webhook@%h,
+    # cpu@%h) are running: a container running only part of them is not ready.
+    # The check reads /proc inside the container, like the production ECS
+    # task definitions. ``celery inspect ping`` imported the whole app on
+    # every run, about 4 CPU-seconds each 15 s, which kept this host at a flat
+    # 11-12 % CPU on its own (RHISE-10584). Remote pings also time out while a
+    # worker drains a large backlog (RHISE-3917). The [x] in each pattern
+    # stops the check's own command line under /proc from matching itself.
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "uv run celery -A app.main:celery_app inspect ping -d io@$$HOSTNAME,webhook@$$HOSTNAME,cpu@$$HOSTNAME 2>/dev/null | grep -c pong | grep -qx 3",
+          "grep -aqs -e '[i]o@%h' /proc/[0-9]*/cmdline && grep -aqs -e '[w]ebhook@%h' /proc/[0-9]*/cmdline && grep -aqs -e '[c]pu@%h' /proc/[0-9]*/cmdline",
         ]
       interval: 15s
       timeout: 10s
@@ -233,11 +231,12 @@ services:
       - DB_PASSWORD=${OW_DB_PASSWORD}
       - REDIS_HOST=redis
       - CELERY_HISTORICAL_CONCURRENCY=2
+    # Local /proc check, as for celery-worker above.
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "uv run celery -A app.main:celery_app inspect ping -d history@$$HOSTNAME 2>/dev/null | grep -q pong",
+          "grep -aqs -e '[h]istory@%h' /proc/[0-9]*/cmdline",
         ]
       interval: 15s
       timeout: 10s
