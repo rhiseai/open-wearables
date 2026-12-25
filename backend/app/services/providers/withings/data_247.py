@@ -201,7 +201,6 @@ class Withings247Data(Base247DataTemplate):
                 value = value * factor
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     provider=self.provider_name,
@@ -304,7 +303,6 @@ class Withings247Data(Base247DataTemplate):
                     continue
                 samples.append(
                     TimeSeriesSampleCreate(
-                        id=uuid4(),
                         user_id=user_id,
                         source=self.provider_name,
                         provider=self.provider_name,
@@ -323,7 +321,6 @@ class Withings247Data(Base247DataTemplate):
                 if passive_calories >= 0:
                     samples.append(
                         TimeSeriesSampleCreate(
-                            id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
                             provider=self.provider_name,
@@ -440,7 +437,6 @@ class Withings247Data(Base247DataTemplate):
                     continue
                 samples.append(
                     TimeSeriesSampleCreate(
-                        id=uuid4(),
                         user_id=user_id,
                         source=self.provider_name,
                         provider=self.provider_name,
@@ -817,7 +813,6 @@ class Withings247Data(Base247DataTemplate):
             readings.append((start_dt, SeriesType.resting_heart_rate, data.hr_min, SessionValue(record_id=stored.id)))
         return [
             TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user_id,
                 provider=self.provider_name,
                 source=self.provider_name,

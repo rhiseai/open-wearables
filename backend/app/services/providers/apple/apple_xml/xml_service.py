@@ -256,7 +256,6 @@ class XMLService:
             )
 
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             external_id=None,
             user_id=user_id,
             source="apple_health_xml",

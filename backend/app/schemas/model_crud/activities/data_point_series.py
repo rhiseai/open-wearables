@@ -94,7 +94,6 @@ class TimeSeriesSampleBase(BaseModel):
 
 
 class TimeSeriesSampleCreate(TimeSeriesSampleBase):
-    id: UUID
     external_id: str | None = None
     provider: str | None = None
     user_connection_id: UUID | None = None
@@ -115,7 +114,6 @@ class TimeSeriesSampleUpdate(TimeSeriesSampleBase):
 class TimeSeriesSampleResponse(TimeSeriesSampleBase):
     """Generic response payload for data point series."""
 
-    id: UUID
     data_source_id: UUID  # ty:ignore[incompatible-mutable-override]
 
 
