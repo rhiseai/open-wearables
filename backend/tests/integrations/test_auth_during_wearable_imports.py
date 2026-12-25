@@ -86,8 +86,6 @@ async def test_healthz_serves_while_api_auth_waits_during_wearable_imports(
         assert release_writers.wait(_WAIT_SECONDS), "Timed out waiting to commit the provider imports"
         return counts
 
-    monkeypatch.setattr(DataPointSeriesRepository, "_insert_data_points", pause_after_merge)
-
     user_id = uuid4()
     providers = (ProviderName.APPLE, ProviderName.OURA)
     with session_factory() as db:
@@ -100,6 +98,15 @@ async def test_healthz_serves_while_api_auth_waits_during_wearable_imports(
 
     start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
     timestamps = [(start + timedelta(seconds=index)).isoformat() for index in range(_BATCH_SIZE)]
+    # Numbering a new data source locks its user until the import commits (migration 0b1e044e76aa), so only
+    # imports into sources that already exist are in flight together: each writes one earlier sample first.
+    earlier = [(start - timedelta(hours=1)).isoformat()]
+    process_sdk_upload_task.process_sdk_upload.run(
+        _apple_records(earlier), "application/json", str(user_id), "apple", str(uuid4())
+    )
+    _import_oura(session_factory, user_id, earlier)
+    monkeypatch.setattr(DataPointSeriesRepository, "_insert_data_points", pause_after_merge)
+
     checkout_started = Event()
     checkout_finished = Event()
     pool_connect = api_engine.pool.connect
@@ -158,7 +165,7 @@ async def test_healthz_serves_while_api_auth_waits_during_wearable_imports(
             counts = db.execute(
                 select(DataSource.provider, func.count(SeriesSample.recorded_at))
                 .join(SeriesSample, SeriesSample.data_source_id == DataSource.id)
-                .where(DataSource.user_id == user_id)
+                .where(DataSource.user_id == user_id, SeriesSample.recorded_at >= start)
                 .group_by(DataSource.provider)
             ).all()
             assert {provider: count for provider, count in counts} == {"apple": _BATCH_SIZE, "oura": _BATCH_SIZE}
