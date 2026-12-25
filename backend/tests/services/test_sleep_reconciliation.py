@@ -334,8 +334,8 @@ def test_failure_during_score_recompute_restores_scores_and_rows(db: Session) ->
     score_id = score.id
     incoming = _record(source, _dt(0), _dt(8), "own")
     with (
-        patch.object(event_record_service, "_recompute_sleep_scores", side_effect=RuntimeError("score failure")),
-        pytest.raises(RuntimeError, match="score failure"),
+        patch.object(event_record_service, "_with_marked_naps", side_effect=RuntimeError("nap marking failure")),
+        pytest.raises(RuntimeError, match="nap marking failure"),
     ):
         event_record_service.create_or_merge_sleep(db, source.user_id, incoming, _detail(incoming), 120)
 
@@ -427,10 +427,7 @@ def test_simultaneous_writers_hold_user_lock_through_creation_and_commit(engine:
             return result.id
 
     try:
-        with (
-            patch.object(event_record_service, "_recompute_sleep_scores"),
-            ThreadPoolExecutor(max_workers=2) as workers,
-        ):
+        with ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(write, True)
             assert first_ready.wait(timeout=10)
             with Session(engine) as probe:

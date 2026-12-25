@@ -115,7 +115,7 @@ HealthKit has no sleep session object, only stage samples, so Open Wearables bui
 1. The app with the SDK uploads new sleep samples when iOS wakes it (HealthKit background delivery or a background refresh). Samples an Apple Watch records usually reach the phone after waking, sometimes hours later: iOS decides when the watch syncs with the phone.
 2. Open Wearables keeps one open session per data source (provider, writer app and device model, so an Apple Watch and the iPhone are separate sources) and writes it to the database with every upload, so a night can be read as soon as its samples arrive.
 3. A session is complete 90 minutes after its last Apple sleep sample ended (the gap that also splits a day into its main sleep and naps), or 2 hours after for any other source (`SLEEP_END_GAP_MINUTES`). Complete sessions are closed every 5 minutes (`SLEEP_SYNC_INTERVAL_SECONDS`) and reported with `is_final: true`. A piece from the same source that arrives after its night was closed is merged into it; one from another source is stored as its own session.
-4. With OW scores on (`OW_SCORES_ENABLED`, the default), the OW sleep score follows within about 10 minutes.
+4. With [Open Wearables Health Scores](/scores/health-scores#open-wearables-health-scores) installed, the night's sleep score follows shortly after.
 
 ## Condensed Workout Samples
 

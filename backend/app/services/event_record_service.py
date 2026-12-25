@@ -9,7 +9,6 @@ from sqlalchemy import event as sa_event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Query, Session, SessionTransaction
 
-from app.config import settings
 from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days
 from app.models import (
@@ -40,7 +39,6 @@ from app.repositories.local_day import stored_timezone
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     EventCategory,
-    HealthScoreCategory,
     ProviderName,
     SeriesType,
     SourceSelection,
@@ -87,14 +85,13 @@ from app.services.outgoing_webhooks.events import (
     on_workout_created,
 )
 from app.services.priority_service import priority_service
-from app.services.scores.sleep_service import sleep_score_service
 from app.services.services import AppService
 from app.services.sleep_finality import final_record_ids
 from app.services.sleep_nap_marking import SleepBlock, flags_own_naps, nap_ids
 from app.services.sleep_reconciliation import merge_sleep_parts
 from app.utils.context import current_sync_payload
 from app.utils.conversion import as_dict_list, as_float, as_int, as_model, minutes_to_seconds
-from app.utils.dates import local_date, local_datetime
+from app.utils.dates import local_date
 from app.utils.pagination import encode_cursor
 from app.utils.structured_logging import get_logger
 
@@ -403,66 +400,6 @@ class EventRecordService(
         is_nap = survivor.id in naps or (keep_source_naps and bool(detail.is_nap))
         return detail.model_copy(update={"is_nap": is_nap})
 
-    def _recompute_sleep_scores(
-        self,
-        db_session: DbSession,
-        user_id: UUID,
-        sleep_dates: set[date],
-        *,
-        fallback_timezone: str | None,
-    ) -> None:
-        """Delete existing internal sleep scores for each date and recompute them immediately.
-
-        Accepts multiple dates so callers can cover both the old and new local
-        date when a session shifts across midnight.  The session data has already
-        been flushed, so sleep_score_service sees up-to-date rows within the
-        same transaction.
-
-        Scores per session rather than per date, matching fill_missing_sleep_scores.
-        The two writers have to agree: recorded_at is what the unique constraint keys
-        on, so a second convention here produces a duplicate score instead of
-        replacing the existing one.
-        """
-        if not settings.ow_scores_enabled:
-            return
-
-        # Widened by a day either side so a session whose local start lands on a target
-        # date is still inside the window whatever its zone offset.
-        window_start = datetime.combine(min(sleep_dates), time.min, tzinfo=timezone.utc) - timedelta(days=1)
-        window_end = datetime.combine(max(sleep_dates), time.min, tzinfo=timezone.utc) + timedelta(days=2)
-
-        scorable = [
-            (record, local_datetime(record.end_datetime, record.zone_offset, fallback_timezone))
-            for record, details in self.crud.get_sleep_records_with_details(
-                db_session, user_id, window_start, window_end
-            )
-            if details is not None and not details.is_nap and details.sleep_total_duration_minutes
-        ]
-
-        # A session running past midnight is scored on the day it ends, so clear the wake
-        # dates of the sessions the caller named as well as the start dates themselves.
-        stale_dates = sleep_dates | {
-            local_end.date()
-            for record, local_end in scorable
-            if local_date(record.start_datetime, record.zone_offset, fallback_timezone) in sleep_dates
-        }
-
-        # Rebuild every session scored on a cleared date, not just the caller's — an
-        # earlier session ending that morning is scored there too and would otherwise
-        # be deleted without being rewritten.
-        sessions = [
-            (record.id, record.data_source_id, local_end)
-            for record, local_end in scorable
-            if local_end.date() in stale_dates
-        ]
-
-        for d in stale_dates:
-            self.health_score_repo.delete_for_user_date(db_session, user_id, d, HealthScoreCategory.SLEEP)
-
-        creators = sleep_score_service.build_internal_sleep_scores(db_session, user_id, sessions)
-        if creators:
-            self.health_score_repo.bulk_create(db_session, creators)
-
     def remark_sleep_naps(
         self,
         db_session: DbSession,
@@ -476,7 +413,7 @@ class EventRecordService(
         """Mark again the naps of one source's sessions ending in ``[start_time, end_time)`` (RHISE-8844).
 
         For history written before the nap rule: every wake date in the window is marked as a write of that day
-        would mark it, and the days whose flags change are rescored. Without ``apply`` the marking is undone and
+        would mark it. Without ``apply`` the marking is undone and
         only the changes are returned. Holds the user's sleep writer lock until the caller ends the transaction;
         the caller commits or rolls back.
         """
@@ -510,20 +447,16 @@ class EventRecordService(
         if not apply:
             savepoint.rollback()
             return changes
-        if changes:
-            self._recompute_sleep_scores(
-                db_session, user_id, {change.wake_date for change in changes}, fallback_timezone=fallback_timezone
-            )
         savepoint.commit()
         return changes
 
     def mark_sleep_naps_after_write(self, db_session: DbSession, user_id: UUID, record: EventRecord) -> None:
-        """Mark the naps of a stored session's wake date and rescore it, then commit.
+        """Mark the naps of a stored session's wake date, then commit.
 
         For Sensor Bio, whose sleep is stored by ``create`` and ``create_detail`` rather than by
         ``create_or_merge_sleep`` (which marks naps inside its own write). The sleep is already committed: on a
-        database error only the marking and the rescore are undone, and the database session stays usable for
-        the caller's next write. The day is marked and rescored again by the next write of a session of that
+        database error only the marking is undone, and the database session stays usable for
+        the caller's next write. The day is marked again by the next write of a session of that
         source that ends on it.
         """
         record_id, data_source_id = record.id, record.data_source_id
@@ -540,7 +473,6 @@ class EventRecordService(
                     keep_source_naps=keep_source_naps,
                     fallback_timezone=fallback_timezone,
                 )
-                self._recompute_sleep_scores(db_session, user_id, {wake_date}, fallback_timezone=fallback_timezone)
         except SQLAlchemyError as e:
             logger.error(
                 "Nap marking failed after sleep write", exc_info=e, record_id=str(record_id), user_id=str(user_id)
@@ -848,7 +780,6 @@ class EventRecordService(
                 keep_source_naps=own_nap_flag,
                 fallback_timezone=fallback_timezone,
             )
-            self._recompute_sleep_scores(db_session, user_id, dates, fallback_timezone=fallback_timezone)
             return survivor, "created", final_detail
 
         final_detail = final_detail.model_copy(update={"record_id": survivor.id})
@@ -907,7 +838,6 @@ class EventRecordService(
             keep_source_naps=own_nap_flag,
             fallback_timezone=fallback_timezone,
         )
-        self._recompute_sleep_scores(db_session, user_id, old_dates, fallback_timezone=fallback_timezone)
         if not duplicates and (start, end, zone_offset, final_detail) == stored:
             # A source with a nap flag of its own sends a nap the rule made as main sleep, and the rule has
             # made it a nap again: the session's values are stored as they were, so nothing is announced.
@@ -1624,7 +1554,7 @@ class EventRecordService(
         data_source = self.data_source_repo.get(db_session, record.data_source_id)
         if not data_source or data_source.user_id != user_id:
             return False
-        # Read before the delete: the day is rescored, and without the night a nap of that day may be its main sleep
+        # Read before the delete: the day is marked again, and without the night a nap of that day may be its main sleep
         fallback_timezone = stored_timezone(db_session, user_id)
         source_id = record.data_source_id
         wake_date = local_date(record.end_datetime, record.zone_offset, fallback_timezone)
@@ -1632,14 +1562,12 @@ class EventRecordService(
         data_type_coverage_repository.refresh_events(
             db_session, [(data_source.user_id, data_source.provider, record.category)]
         )
-        if category == EventCategory.SLEEP:
-            if not flags_own_naps(data_source.provider):
-                # Its nap flags are all the rule's (sleep_nap_marking): the day is marked again both ways. A source
-                # with a flag of its own keeps its flags as they are, as upstream does.
-                self._mark_naps(
-                    db_session, source_id, {wake_date}, keep_source_naps=False, fallback_timezone=fallback_timezone
-                )
-            self._recompute_sleep_scores(db_session, user_id, {wake_date}, fallback_timezone=fallback_timezone)
+        if category == EventCategory.SLEEP and not flags_own_naps(data_source.provider):
+            # Its nap flags are all the rule's (sleep_nap_marking): the day is marked again both ways. A source
+            # with a flag of its own keeps its flags as they are, as upstream does.
+            self._mark_naps(
+                db_session, source_id, {wake_date}, keep_source_naps=False, fallback_timezone=fallback_timezone
+            )
         db_session.commit()
         return True
 
