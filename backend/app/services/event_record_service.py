@@ -493,7 +493,12 @@ class EventRecordService(
         db_session.commit()
 
     def claim_sleep_stored_without_id(self, db_session: DbSession, user_id: UUID, record: EventRecordCreate) -> None:
-        """Give the record's external_id to the overlapping night of its provider stored without one."""
+        """Give the record's external_id to the overlapping night of its provider stored without one.
+
+        Under the user's sleep lock, held until the caller ends the transaction: the night is locked for update,
+        and a rollup holding the sleep lock waits on it otherwise while this waits on the lock in the save.
+        """
+        self.lock_sleep_user(db_session, user_id)
         self.crud.claim_sleep_stored_without_id(db_session, user_id, record)
 
     def find_adjacent_sleep_record(
