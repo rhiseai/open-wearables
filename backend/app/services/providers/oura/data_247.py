@@ -962,7 +962,6 @@ class Oura247Data(Base247DataTemplate):
 
         oura_sleep_id = normalized_sleep.get("oura_sleep_id")
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user_id,
             source=self.provider_name,
             recorded_at=recorded_at,
