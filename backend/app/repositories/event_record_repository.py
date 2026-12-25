@@ -1353,9 +1353,8 @@ class EventRecordRepository(
         # is_nap can be True, False, or NULL - we treat NULL as "not a nap"
         is_main_sleep = func.coalesce(SleepDetails.is_nap, False) == False  # noqa: E712
 
-        # Local calendar date the session ended (wake-up date) — mirrors score
-        # date logic in fill_missing_sleep_scores_task so chart, score, and
-        # session list all key on the same date.
+        # Local calendar date the session ended (wake-up date), the date sleep scores are shown on,
+        # so chart, score and session list all key on the same date.
         local_sleep_date = cast(
             local_wall_clock(
                 EventRecord.end_datetime, EventRecord.zone_offset, reading_timezone(user_id, fallback_timezone)
@@ -1981,31 +1980,6 @@ class EventRecordRepository(
         if stored is not None and stored.external_id is None:
             stored.external_id = record.external_id
             db_session.flush()
-
-    def get_sleep_records_with_details(
-        self,
-        db_session: DbSession,
-        user_id: UUID,
-        start_dt: datetime,
-        end_dt: datetime,
-    ) -> list[tuple[EventRecord, SleepDetails | None]]:
-        """Return sleep EventRecords with their SleepDetails that overlap [start_dt, end_dt).
-
-        Uses an outerjoin so sessions with no stage data are still included.
-        """
-        rows = (
-            db_session.query(EventRecord, SleepDetails)
-            .join(DataSource, EventRecord.data_source_id == DataSource.id)
-            .outerjoin(SleepDetails, SleepDetails.record_id == EventRecord.id)
-            .filter(
-                DataSource.user_id == user_id,
-                EventRecord.category == EventCategory.SLEEP,
-                EventRecord.end_datetime >= start_dt,
-                EventRecord.start_datetime < end_dt,
-            )
-            .all()
-        )
-        return [(event_record, sleep_details) for event_record, sleep_details in rows]
 
 
 def local_days(source_id: UUID, start: datetime, end: datetime, zone_offset: str | None) -> list[tuple[UUID, date]]:

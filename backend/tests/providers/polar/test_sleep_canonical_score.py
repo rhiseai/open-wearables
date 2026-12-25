@@ -2,14 +2,13 @@
 
 from datetime import datetime, timezone
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, EventRecord, HealthScore, User
 from app.schemas.providers.polar import PolarWebhookEventType
-from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
 from app.services.providers.polar.data_247 import Polar247Data
 from app.services.providers.polar.strategy import PolarStrategy
@@ -30,11 +29,6 @@ def _raw(start_hour: int, end_hour: int) -> dict[str, Any]:
         "total_interruption_duration": 0,
         "sleep_score": 82,
     }
-
-
-@pytest.fixture(autouse=True)
-def _isolate_internal_scores(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(event_record_service, "_recompute_sleep_scores", MagicMock())
 
 
 @pytest.mark.parametrize("entrypoint", ["webhook", "range"])

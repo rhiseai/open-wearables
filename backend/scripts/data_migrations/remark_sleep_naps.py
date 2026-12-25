@@ -5,17 +5,17 @@ Since RHISE-7780 every sleep write marks the naps of its source's wake date:
 sessions less than 90 minutes apart are one sleep, the chain with the most
 sleep is the day's main sleep, the rest are naps. Days written before that
 keep their old flags. A WHOOP or Oura day can still count a short sleep
-before the night as its main sleep, with its score, and an Apple day never
+before the night as its main sleep, and an Apple day never
 has a nap.
 
 This script marks every wake date of every sleep source in the window as a
-write of that day would (``event_record_service.remark_sleep_naps``), and
-rescores the days whose flags change. Sources that flag their own naps keep
+write of that day would (``event_record_service.remark_sleep_naps``).
+Sources that flag their own naps keep
 them; the rule only adds naps to them. Apple nights already merged under the
 old 120-minute gap stay one session: their pieces are gone.
 
-Safe to run again: a day whose flags already follow the rule is not touched
-and not rescored. One source per transaction, under the user's sleep writer
+Safe to run again: a day whose flags already follow the rule is not
+touched. One source per transaction, under the user's sleep writer
 lock, so live sleep writes for that user wait for it. ``--pause`` sleeps
 between sources to spread the load.
 
