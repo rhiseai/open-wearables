@@ -380,38 +380,32 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         provider: str,
         refresh_token: str,
     ) -> UserConnection | None:
-        """Revoke a connection in a single UPDATE, but only while it still holds *refresh_token*.
+        """Revoke a connection, but only while it still holds *refresh_token*.
 
-        Guarding the UPDATE on the refresh token makes the check and the revoke one
-        atomic statement.  Without it a concurrent refresh could rotate the token
-        pair in between and the connection would be revoked despite holding valid
-        tokens — the failure mode of providers with single-use refresh tokens.
+        The row is locked before its token is compared, so a concurrent refresh can't rotate the token
+        pair in between and lose a connection that holds valid tokens: the failure mode of providers with
+        single-use refresh tokens. The comparison is in Python because the stored token is encrypted, and
+        no two ciphertexts of it are equal (app.utils.token_encryption).
 
         Returns the revoked connection, or None when nothing was revoked (the token
         was rotated, or the connection is already revoked or gone).
         """
-        result = cast(
-            CursorResult[tuple[()]],
-            db_session.execute(
-                update(UserConnection)
-                .where(
-                    and_(
-                        UserConnection.user_id == user_id,
-                        UserConnection.provider == provider,
-                        UserConnection.refresh_token == refresh_token,
-                        UserConnection.status != ConnectionStatus.REVOKED,
-                    ),
-                )
-                .values(
-                    status=ConnectionStatus.REVOKED,
-                    updated_at=datetime.now(timezone.utc),
-                ),
-            ),
+        connection = db_session.scalar(
+            select(UserConnection)
+            .where(
+                UserConnection.user_id == user_id,
+                UserConnection.provider == provider,
+                UserConnection.status != ConnectionStatus.REVOKED,
+            )
+            .with_for_update()
+            # The session may hold the row as it was before a concurrent refresh.
+            .execution_options(populate_existing=True)
         )
-        db_session.commit()
-        if not result.rowcount:
+        if connection is None or connection.refresh_token != refresh_token:
+            # Ends the transaction, and the lock with it.
+            db_session.commit()
             return None
-        return self.get_by_user_and_provider_fresh(db_session, user_id, provider)
+        return self.mark_as_revoked(db_session, connection)
 
     def update_scope(self, db_session: DbSession, connection: UserConnection, scope: str | None) -> UserConnection:
         """Update connection scope (e.g. when user changes permissions on Garmin Connect)."""

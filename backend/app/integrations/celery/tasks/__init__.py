@@ -33,6 +33,7 @@ from .process_aws_upload_task import complete_and_process_aws_upload, process_aw
 from .process_sdk_sleep_task import process_sdk_sleep
 from .process_sdk_upload_task import process_sdk_upload
 from .process_xml_upload_task import process_xml_upload
+from .provider_token_encryption_task import apply_provider_token_encryption
 from .provider_webhooks_task import reconcile_provider_webhooks
 from .refresh_dashboard_stats_task import refresh_dashboard_total_data_points
 from .release_app_seat_task import release_app_seat
@@ -66,6 +67,7 @@ __all__ = [
     "complete_and_process_aws_upload",
     # Other tasks
     "dispatch_extension_events",
+    "apply_provider_token_encryption",
     "repair_condensed_series",
     "close_stale_sync_runs",
     "finalize_stale_sleeps",
