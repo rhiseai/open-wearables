@@ -22,17 +22,18 @@
 
 services:
   # ---------------------------------------------------------------------------
-  # Traefik — HTTP reverse proxy (no TLS, EC2 public DNS)
-  # Port 80  → frontend dashboard
-  # Port 8000 → backend API
+  # Traefik — TLS-terminating HTTP reverse proxy
   # ---------------------------------------------------------------------------
   # Single HTTPS entrypoint on :443 (TLS via Let's Encrypt TLS-ALPN challenge).
   # Both services share ``ow-staging.getlucie.ai``; routing is path-based:
   #   /api/* → ow-api     (stripPrefix middleware removes /api before forward)
   #   /*     → ow-dashboard
   # :80 exists only to redirect to :443 (required for ACME renewals anyway).
+  # Built with Go 1.24 or later, Traefik offers the hybrid post-quantum key
+  # exchange X25519MLKEM768 by default and keeps X25519 for older clients, so
+  # do not set curvePreferences. v3.2 could not negotiate it.
   traefik:
-    image: traefik:v3.2
+    image: traefik:v3.7.23
     container_name: traefik
     restart: unless-stopped
     command:
