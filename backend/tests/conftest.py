@@ -34,6 +34,7 @@ from app.main import api, celery_app
 from app.models import SeriesTypeDefinition
 from app.schemas.enums import SERIES_TYPE_DEFINITIONS
 from app.services.outgoing_webhooks.subscriptions import clear_subscription_cache
+from app.utils import token_encryption
 from app.utils.structured_logging import strict_attributes
 from tests import factories
 from tests.utils import RecordingRouter
@@ -193,6 +194,17 @@ def set_factory_session(request: pytest.FixtureRequest) -> Generator[None]:
     factories.session_provider.reset(token)
     if used:
         factories.BaseFactory.reset_session()
+
+
+@pytest.fixture(autouse=True)
+def provider_token_write_schedule(db: Session) -> Generator[None, None, None]:
+    """Token writes go by the encryption marker in the test transaction (none: plaintext), read afresh per test."""
+    with patch.object(
+        token_encryption, "_load_encryption_start", lambda: token_encryption.read_encryption_start(db.connection())
+    ):
+        token_encryption.write_schedule.reset()
+        yield
+    token_encryption.write_schedule.reset()
 
 
 @pytest.fixture
