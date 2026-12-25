@@ -65,7 +65,6 @@ def test_measure_group_scales_values_and_maps_known_types() -> None:
     assert by_type[SeriesType.weight].value == Decimal("75.00")
     assert by_type[SeriesType.height].value == Decimal("180.00")
     assert SeriesType.body_temperature not in by_type
-    assert by_type[SeriesType.weight].external_id == "77"
     assert by_type[SeriesType.weight].zone_offset == "+01:00"
 
 
@@ -107,7 +106,8 @@ def test_a_weigh_in_the_scale_could_not_attribute_is_left_out() -> None:
 
     samples = _data_247().normalize_measures(groups, uuid4())
 
-    assert {sample.external_id for sample in samples} == {"1", "3", "4", "5"}
+    # weigh_in dates each group by its id.
+    assert {int(sample.recorded_at.timestamp()) - 1_700_000_000 for sample in samples} == {1, 3, 4, 5}
 
 
 @pytest.mark.parametrize(

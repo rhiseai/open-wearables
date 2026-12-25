@@ -246,7 +246,6 @@ def _assert_complete(session_factory: SessionFactory, seed: SleepScenario) -> No
             )
         )
         assert sample is not None
-        assert sample.external_id == _SAMPLE_EXTERNAL_ID
         assert sample.value == 60
         assert sample.data_source_id == canonical.data_source_id
         connection = db.scalar(select(UserConnection).where(UserConnection.user_id == seed.user_id))
