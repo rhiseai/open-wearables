@@ -77,7 +77,7 @@ _PAIR_ZONE_OFFSET = f"coalesce(min(s.zone_offset), {offset_at_sql('min(s.recorde
 _SAMPLES_OF_PAIR = f"""
     FROM series_sample s
     WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
-        AND s.recorded_at >= :lo AND s.recorded_at < :hi AND s.is_daily_total IS NOT TRUE
+        AND s.recorded_at >= :lo AND s.recorded_at < :hi
         AND {_PAIR_DAY} BETWEEN :first_day AND :last_day
 """
 

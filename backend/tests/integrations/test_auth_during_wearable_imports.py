@@ -156,7 +156,7 @@ async def test_healthz_serves_while_api_auth_waits_during_wearable_imports(
 
         with session_factory() as db:
             counts = db.execute(
-                select(DataSource.provider, func.count(SeriesSample.id))
+                select(DataSource.provider, func.count(SeriesSample.recorded_at))
                 .join(SeriesSample, SeriesSample.data_source_id == DataSource.id)
                 .where(DataSource.user_id == user_id)
                 .group_by(DataSource.provider)
