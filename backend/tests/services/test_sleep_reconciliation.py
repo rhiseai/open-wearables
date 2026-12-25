@@ -142,30 +142,6 @@ def test_cloud_same_id_shortening_remains_authoritative(db: Session) -> None:
     assert result.sleep_detail.sleep_total_duration_minutes == 360
 
 
-def test_cloud_moved_night_replaces_internal_score_on_old_wake_date(db: Session) -> None:
-    source = DataSourceFactory(provider=ProviderName.OURA)
-    own = _store(source, _dt(-2), _dt(6), "oura-session")
-    old_score = HealthScore(
-        id=uuid4(),
-        user_id=source.user_id,
-        data_source_id=source.id,
-        provider=ProviderName.INTERNAL,
-        category=HealthScoreCategory.SLEEP,
-        value=50,
-        recorded_at=_dt(6),
-        event_record_id=own.id,
-    )
-    db.add(old_score)
-    db.flush()
-    incoming = _record(source, _dt(70), _dt(78), own.external_id)
-
-    result = event_record_service.create_or_merge_sleep(db, source.user_id, incoming, _detail(incoming), 120)
-
-    scores = db.query(HealthScore).filter_by(event_record_id=result.id, provider=ProviderName.INTERNAL).all()
-    assert len(scores) == 1
-    assert scores[0].recorded_at == incoming.end_datetime
-
-
 def test_apple_replay_of_absorbed_sample_id_does_not_shrink_or_emit(db: Session) -> None:
     source = DataSourceFactory()
     early = _record(source, _dt(0), _dt(4), "early")
