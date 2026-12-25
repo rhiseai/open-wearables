@@ -39,6 +39,7 @@ from .refresh_dashboard_stats_task import refresh_dashboard_total_data_points
 from .release_app_seat_task import release_app_seat
 from .renew_oura_webhooks_task import renew_oura_webhooks
 from .repair_condensed_series_task import repair_condensed_series
+from .rewrite_series_short_ids_task import rewrite_series_short_ids
 from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
 from .strava_stream_retry_task import retry_strava_stream_ingest
@@ -69,6 +70,7 @@ __all__ = [
     "dispatch_extension_events",
     "apply_provider_token_encryption",
     "repair_condensed_series",
+    "rewrite_series_short_ids",
     "close_stale_sync_runs",
     "finalize_stale_sleeps",
     "process_sdk_sleep",
