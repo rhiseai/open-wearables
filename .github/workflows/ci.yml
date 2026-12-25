@@ -1,14 +1,10 @@
 name: CI
 
 on:
+  # No paths filter: the ruleset on main and develop requires these jobs, and a
+  # workflow that never starts leaves them pending, which blocks the merge. The
+  # `changes` job skips what a PR does not touch, and a skipped job counts as passed.
   pull_request:
-    paths:
-      - "mcp/**"
-      - "backend/**"
-      - "frontend/**"
-      - "docs/openapi.json"
-      # make init; its tests run with the backend tests
-      - "scripts/**"
 
 jobs:
   # Detect which parts of the codebase changed
@@ -29,6 +25,7 @@ jobs:
           filters: |
             backend:
               - 'backend/**'
+              # make init; its tests run with the backend tests
               - 'scripts/**'
             frontend:
               - 'frontend/**'
