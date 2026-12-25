@@ -342,7 +342,6 @@ class TestOura247RestingHeartRatePersistence:
         assert sample.zone_offset == "+00:00"
         assert sample.user_id == base_sleep["user_id"]
         assert sample.source == "oura"
-        assert sample.external_id == "sleep-abc123"
         db.commit.assert_called_once()
 
     def test_falls_back_to_average_heart_rate(

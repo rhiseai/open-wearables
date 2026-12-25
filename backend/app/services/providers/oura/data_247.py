@@ -960,7 +960,6 @@ class Oura247Data(Base247DataTemplate):
         if rhr is None:
             return
 
-        oura_sleep_id = normalized_sleep.get("oura_sleep_id")
         sample = TimeSeriesSampleCreate(
             user_id=user_id,
             source=self.provider_name,
@@ -968,7 +967,6 @@ class Oura247Data(Base247DataTemplate):
             zone_offset=zone_offset,
             value=Decimal(str(rhr)),
             series_type=SeriesType.resting_heart_rate,
-            external_id=str(oura_sleep_id) if oura_sleep_id else None,
         )
         try:
             timeseries_service.bulk_create_samples(db, [sample])
