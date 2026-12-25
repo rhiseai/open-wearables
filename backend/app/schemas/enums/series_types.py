@@ -186,7 +186,7 @@ class SeriesType(str, Enum):
     menstrual_flow = "menstrual_flow"
     cervical_mucus_quality = "cervical_mucus_quality"
     ovulation_test_result = "ovulation_test_result"
-    basal_body_temperature = "basal_body_temperature"
+    basal_body_temperature = "basal_body_temperature"  # at rest after waking, for cycle tracking
 
     # =========================================================================
     # MINDFULNESS (IDs 280-299)
@@ -308,6 +308,7 @@ SERIES_TYPE_DEFINITIONS: list[tuple[int, SeriesType, str]] = [
     (53, SeriesType.body_water_mass, "kg"),
     (54, SeriesType.body_water_percentage, "percent"),
     (55, SeriesType.hip_circumference, "cm"),
+    # 56 is upstream's id for basal_body_temperature; the fork stored it under 263 first and keeps that.
     # -------------------------------------------------------------------------
     # BIOMETRICS - Fitness Metrics (IDs 60-79)
     # -------------------------------------------------------------------------
