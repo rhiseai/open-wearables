@@ -8,6 +8,7 @@ from redis.exceptions import RedisError
 from app.database import DbSession
 from app.integrations import rollup_queue
 from app.integrations.celery.tasks.delete_user_webhook_payloads_task import delete_user_webhook_payloads
+from app.integrations.celery.tasks.release_app_seat_task import release_app_seat
 from app.models import User
 from app.repositories.archival_repository import ArchivalSettingRepository
 from app.repositories.series_rollup_repository import SeriesRollupRepository
@@ -24,6 +25,7 @@ from app.schemas.model_crud.user_management import (
     UserUpdateInternal,
 )
 from app.schemas.utils import OldPaginatedResponse
+from app.services.app_registration_service import app_registration_service
 from app.services.outgoing_webhooks import svix as svix_service
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.garmin.backfill_state import force_release_backfill_lock
@@ -171,7 +173,17 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
                 error=str(e),
             )
         self._schedule_webhook_payload_deletion(user_id)
+        self._schedule_app_seat_release(db_session, user_id)
         return deleted
+
+    def _schedule_app_seat_release(self, db_session: DbSession, user_id: UUID) -> None:
+        """Free the user's Open Wearables Connect app seat, if the instance is registered for the app."""
+        if not app_registration_service.is_registered(db_session):
+            return
+        try:
+            release_app_seat.apply_async(args=[str(user_id)])
+        except Exception as e:
+            logger.warning("Failed to schedule app seat release on user deletion", user_id=user_id, error=str(e))
 
     def _schedule_webhook_payload_deletion(self, user_id: UUID) -> None:
         """Delete the user's outgoing webhook payloads from Svix in the background.
