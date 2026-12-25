@@ -2,11 +2,13 @@ import importlib
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.integrations.celery.tasks.archival_task import roll_up_queued_days
@@ -666,6 +668,40 @@ class TestSeriesRollup:
         repo.roll_up(db, source.id, [DAY], frozen_before=DAY)
 
         assert [row.avg for row in db.query(EventRecordAggregate)] == [Decimal("120")]
+
+    def test_a_rollup_waits_for_the_users_sleep_writer(self, db: Session, engine: Engine) -> None:
+        """A sleep writer locks the sessions it merges in start order, the rollup in id order: the rollup must
+        wait for the writer's sleep lock before it locks a session, or the two deadlock (RHISE-10675)."""
+        source = DataSourceFactory()
+        EventRecordFactory(
+            data_source=source,
+            category="sleep",
+            type="sleep_session",
+            start_datetime=datetime(2099, 1, 1, tzinfo=timezone.utc),
+            duration_seconds=8 * 3600,
+        )
+        db.execute(text("SET LOCAL lock_timeout = '200ms'"))
+
+        with Session(engine) as writer:
+            EventRecordRepository.lock_sleep_user(writer, source.user_id)
+            with pytest.raises(OperationalError, match="lock timeout"):
+                SeriesRollupRepository().roll_up(db, source.id, [DAY])
+
+    def test_an_sdk_source_takes_the_sleep_lock_before_the_source_lock(self, db: Session) -> None:
+        """Sleep writers take the sleep lock first and the source lock when they create a source: one order."""
+        source = DataSourceFactory(provider=ProviderName.APPLE)
+        locks = Mock()
+
+        with (
+            patch.object(EventRecordRepository, "lock_sleep_user", locks.sleep),
+            patch.object(DataSourceRepository, "lock_users", locks.sources),
+        ):
+            SeriesRollupRepository().roll_up(db, source.id, [DAY])
+
+        assert locks.mock_calls == [
+            call.sleep(db, source.user_id),
+            call.sources(db, ProviderName.APPLE, {source.user_id}),
+        ]
 
 
 class TestRollupRuns:

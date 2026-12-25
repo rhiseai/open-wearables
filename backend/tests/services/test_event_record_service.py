@@ -15,6 +15,8 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.integrations.rollup_queue import pop_dirty_days
@@ -1773,6 +1775,41 @@ class TestCreateOrMergeSleep:
         assert self._sleep_coverage_end_after_sending(db, data_source, self._dt(8)) == self._dt(8)
         assert self._sleep_coverage_end_after_sending(db, data_source, self._dt(7)) == self._dt(8)
         assert self._sleep_coverage_end_after_sending(db, data_source, self._dt(9)) == self._dt(9)
+
+
+class TestClaimSleepStoredWithoutId:
+    def test_the_claim_waits_for_the_users_sleep_lock(self, db: Session, engine: Engine) -> None:
+        """The claim locks the night for update: taken before the sleep lock, it deadlocks with a rollup that
+        holds the lock and waits on that night (RHISE-10675)."""
+        data_source = DataSourceFactory(provider=ProviderName.POLAR, source="polar")
+        start = datetime(2026, 3, 21, 23, tzinfo=timezone.utc)
+        EventRecordFactory(
+            data_source=data_source,
+            category="sleep",
+            type="sleep_session",
+            external_id=None,
+            start_datetime=start,
+            duration_seconds=8 * 3600,
+        )
+        record = EventRecordCreate(
+            id=uuid4(),
+            category="sleep",
+            type="sleep_session",
+            source_name="polar",
+            source="polar",
+            provider=ProviderName.POLAR,
+            user_id=data_source.user_id,
+            external_id="sleep-2026-03-22",
+            start_datetime=start,
+            end_datetime=start + timedelta(hours=8),
+            duration_seconds=8 * 3600,
+        )
+        db.execute(text("SET LOCAL lock_timeout = '200ms'"))
+
+        with Session(engine) as rollup:
+            event_record_service.lock_sleep_user(rollup, data_source.user_id)
+            with pytest.raises(OperationalError, match="lock timeout"):
+                event_record_service.claim_sleep_stored_without_id(db, data_source.user_id, record)
 
 
 class TestGetSleepSessions:
