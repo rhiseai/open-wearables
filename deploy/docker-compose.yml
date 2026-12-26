@@ -43,6 +43,7 @@ services:
       - "--entrypoints.websecure.address=:443"
       - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
       - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+      - "--entrypoints.websecure.http.middlewares=security-headers@docker"
       - "--certificatesresolvers.letsencrypt.acme.email=${SERVER_EMAIL:-admin@getlucie.ai}"
       - "--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json"
       - "--certificatesresolvers.letsencrypt.acme.tlschallenge=true"
@@ -56,6 +57,15 @@ services:
       - traefik_letsencrypt:/letsencrypt
     networks:
       - ow-network
+    # Applied to every HTTPS route by the websecure entrypoint above. Defined here
+    # and not on ``app`` or ``frontend``: a rollout runs their old and new
+    # containers side by side, and the headers must not depend on either.
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.middlewares.security-headers.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.security-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.security-headers.headers.frameDeny=true"
+      - "traefik.http.middlewares.security-headers.headers.contentSecurityPolicy=frame-ancestors 'none'"
 
   # ---------------------------------------------------------------------------
   # Postgres (self-hosted for staging; prod will move to RDS later)
