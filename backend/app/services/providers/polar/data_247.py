@@ -75,6 +75,8 @@ _T = TypeVar("_T", bound=BaseModel)
 # Polar's range endpoints accept at most 28 days per request.
 _MAX_REQUEST_SPAN = timedelta(days=27)
 
+_SLEEP_WISE_EVENTS = (PolarWebhookEventType.SLEEP_WISE_ALERTNESS, PolarWebhookEventType.SLEEP_WISE_CIRCADIAN_BEDTIME)
+
 # Saves one data type for one window (from, to) and reports the rows it wrote.
 _WindowSave = Callable[[datetime, datetime], WriteCounts | int]
 
@@ -144,6 +146,21 @@ class Polar247Data(Base247DataTemplate):
             if e.upstream_status in (HTTPStatus.NOT_FOUND, HTTPStatus.NO_CONTENT):
                 return None
             raise
+
+    def _fetch_date_range(
+        self, db: DbSession, user_id: UUID, endpoint: str, first_day: date, last_day: date
+    ) -> list[dict[str, Any]]:
+        """Fetch a list endpoint for a range of days, in as many requests as Polar's span limit needs."""
+        # Polar takes dates, both ends inclusive, so the chunks advance by date: advancing by
+        # datetime would skip the last day when the window ends earlier in the day than it starts.
+        results: list[dict[str, Any]] = []
+        chunk_start = first_day
+        while chunk_start <= last_day:
+            chunk_end = min(chunk_start + _MAX_REQUEST_SPAN, last_day)
+            params = {"from": chunk_start.isoformat(), "to": chunk_end.isoformat()}
+            results.extend(self._make_api_request(db, user_id, endpoint, params=params) or [])
+            chunk_start = chunk_end + timedelta(days=1)
+        return results
 
     def _parse_time_key(self, key: str) -> time:
         parts = key.split(":")
@@ -818,18 +835,7 @@ class Polar247Data(Base247DataTemplate):
         start_time: datetime,
         end_time: datetime,
     ) -> list[dict[str, Any]]:
-        """Fetch a biosensing list endpoint; Polar enforces a max 28-day window per request."""
-        # Polar takes dates, both ends inclusive, so the chunks advance by date: advancing by
-        # datetime would skip the last day when the window ends earlier in the day than it starts.
-        results: list[dict[str, Any]] = []
-        chunk_start = start_time.date()
-        last_day = end_time.date()
-        while chunk_start <= last_day:
-            chunk_end = min(chunk_start + timedelta(days=27), last_day)
-            params = {"from": chunk_start.isoformat(), "to": chunk_end.isoformat()}
-            results.extend(self._make_api_request(db, user_id, endpoint, params=params) or [])
-            chunk_start = chunk_end + timedelta(days=1)
-        return results
+        return self._fetch_date_range(db, user_id, endpoint, start_time.date(), end_time.date())
 
     # -------------------------------------------------------------------------
     # Elixir — Body Temperature: GET /v3/users/biosensing/bodytemperature
@@ -1113,6 +1119,20 @@ class Polar247Data(Base247DataTemplate):
             db.rollback()
             raise
 
+    def _fetch_webhook_entity(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        event_type: PolarWebhookEventType | str,
+        path: str,
+        params: dict[str, str],
+    ) -> Any:
+        if event_type in _SLEEP_WISE_EVENTS and {"from", "to"} <= params.keys():
+            # The range Polar puts in the webhook URL can be longer than it accepts back (RHISE-10739).
+            first_day, last_day = (date.fromisoformat(params[key]) for key in ("from", "to"))
+            return self._fetch_date_range(db, user_id, path, first_day, last_day)
+        return self._make_api_request(db, user_id, path, params=params or None)
+
     def fetch_and_save_from_webhook(
         self,
         db: DbSession,
@@ -1125,7 +1145,7 @@ class Polar247Data(Base247DataTemplate):
         request_params = dict(params or {})
         if event_type == PolarWebhookEventType.ACTIVITY_SUMMARY:
             request_params["activity_zones"] = "true"
-        raw = self._make_api_request(db, user_id, path, params=request_params or None)
+        raw = self._fetch_webhook_entity(db, user_id, event_type, path, request_params)
         if not raw:
             return {}
 

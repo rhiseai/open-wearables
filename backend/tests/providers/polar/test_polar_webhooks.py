@@ -1,5 +1,6 @@
 """Polar webhook URLs must reach the API with their query parameters intact."""
 
+from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -12,8 +13,7 @@ from app.models import HealthScore
 from app.services.providers.polar.strategy import PolarStrategy
 from tests.factories import UserFactory
 
-
-@pytest.mark.parametrize(
+_SLEEPWISE_EVENTS = pytest.mark.parametrize(
     ("event_type", "resource", "score_fields", "saved_key"),
     [
         (
@@ -30,6 +30,9 @@ from tests.factories import UserFactory
         ),
     ],
 )
+
+
+@_SLEEPWISE_EVENTS
 def test_sleepwise_webhook_fetches_range_and_saves_each_score(
     db: Session, event_type: str, resource: str, score_fields: dict[str, Any], saved_key: str
 ) -> None:
@@ -71,6 +74,68 @@ def test_sleepwise_webhook_fetches_range_and_saves_each_score(
     assert len(scores) == 2
     assert {score.recorded_at.day for score in scores} == {1, 2}
     assert all(score.provider == "polar" for score in scores)
+
+
+@_SLEEPWISE_EVENTS
+@pytest.mark.parametrize(
+    ("first", "last", "windows"),
+    [
+        ("2026-11-30", "2026-11-30", [("2026-11-30", "2026-11-30")]),
+        ("2026-11-30", "2026-12-27", [("2026-11-30", "2026-12-27")]),
+        ("2026-11-30", "2026-12-28", [("2026-11-30", "2026-12-27"), ("2026-12-28", "2026-12-28")]),
+        ("2026-11-30", "2026-12-30", [("2026-11-30", "2026-12-27"), ("2026-12-28", "2026-12-30")]),
+    ],
+)
+def test_sleepwise_webhook_splits_a_range_polar_would_reject(
+    db: Session,
+    event_type: str,
+    resource: str,
+    score_fields: dict[str, Any],
+    saved_key: str,
+    first: str,
+    last: str,
+    windows: list[tuple[str, str]],
+) -> None:
+    user = UserFactory()
+    handler = PolarStrategy().webhooks
+    handler.connection_repo = MagicMock()
+    handler.connection_repo.get_by_provider_user_id.return_value = SimpleNamespace(user_id=user.id)
+    real_client = httpx.Client
+    requested: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        requested.append((params["from"], params["to"]))
+        start, end = date.fromisoformat(params["from"]), date.fromisoformat(params["to"])
+        if (end - start).days >= 28:
+            return httpx.Response(400, text="Date range between from and to cannot be more than 28 days")
+        days = [start + timedelta(days=n) for n in range((end - start).days + 1)]
+        return httpx.Response(200, json=[{**score_fields, "period_start_time": f"{d}T07:00:00+00:00"} for d in days])
+
+    with (
+        patch("app.services.providers.api_client.get_valid_token", return_value="test-token"),
+        patch(
+            "app.services.providers.api_client.httpx.Client",
+            side_effect=lambda *_, **__: real_client(transport=httpx.MockTransport(respond)),
+        ),
+    ):
+        result = handler.process_payload(
+            db,
+            {
+                "event": event_type,
+                "user_id": 123,
+                "url": f"https://www.polaraccesslink.com/v3/users/sleepwise/{resource}/date?from={first}&to={last}",
+            },
+            "polar-sleepwise-long-range",
+        )
+
+    day_count = (date.fromisoformat(last) - date.fromisoformat(first)).days + 1
+    assert requested == windows
+    assert result == {"status": "accepted", "user_id": str(user.id), "saved": {saved_key: day_count}}
+    scores = db.query(HealthScore).filter_by(user_id=user.id).all()
+    assert {score.recorded_at.date() for score in scores} == {
+        date.fromisoformat(first) + timedelta(days=n) for n in range(day_count)
+    }
 
 
 @pytest.mark.parametrize(
