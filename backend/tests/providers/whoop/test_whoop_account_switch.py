@@ -2,9 +2,13 @@
 
 from uuid import UUID
 
+import pytest
+from pytest_mock import MockerFixture
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, EventRecord, HealthScore, User, UserConnection
+from app.repositories import UserConnectionRepository
 from app.schemas.enums import ProviderName
 from app.schemas.model_crud.credentials import OAuthState, OAuthTokenResponse
 from app.services.providers.whoop.strategy import WhoopStrategy
@@ -54,6 +58,24 @@ def test_reconnect_to_another_account_deletes_previous_account_data(db: Session)
     assert db.query(DataSource).filter_by(user_id=user.id, provider=ProviderName.WHOOP).count() == 0
     assert db.query(EventRecord).count() == 0
     assert db.query(HealthScore).filter_by(user_id=user.id).count() == 0
+
+
+def test_a_sign_in_that_is_not_saved_keeps_the_previous_account_data(db: Session, mocker: MockerFixture) -> None:
+    """The deletion and the new tokens are one transaction (RHISE-10896)."""
+    user = UserFactory()
+    UserConnectionFactory(user=user, provider="whoop", provider_user_id="37355326")
+    data_source = _seed_whoop_data(db, user)
+    db.commit()
+    mocker.patch.object(
+        UserConnectionRepository, "update_connection_info", side_effect=OperationalError("", None, Exception())
+    )
+
+    with pytest.raises(OperationalError):
+        _reconnect(db, user.id, 37348761)
+    db.rollback()
+
+    assert db.query(EventRecord).filter_by(data_source_id=data_source.id).count() == 1
+    assert db.query(HealthScore).filter_by(user_id=user.id).count() == 1
 
 
 def test_reconnect_to_the_same_account_keeps_its_data(db: Session) -> None:
