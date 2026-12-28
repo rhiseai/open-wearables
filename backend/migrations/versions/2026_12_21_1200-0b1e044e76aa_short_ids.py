@@ -5,6 +5,9 @@ Revises: 7045b6620672
 
 Users and data sources get short numbers that series_sample will key on instead of the source UUID.
 Existing rows are numbered in creation order here; the triggers number every later insert.
+
+Imports write these tables in every order, so a migration that holds two of them deadlocks with one. Each step below
+locks one of them and is committed before the next. A step can therefore run again after a later one failed.
 """
 
 from typing import Sequence, Union
@@ -70,8 +73,75 @@ SHORT_ID_SQL = (
 _SOURCES_PER_USER_LIMIT = 65536
 
 
-def upgrade() -> None:
+def _commit_step() -> None:
+    """End the transaction, and with it the step's locks."""
+    with op.get_context().autocommit_block():
+        pass
+
+
+def _begin_step() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+
+
+def _create_short_id_sql(table: str) -> None:
+    """The function and trigger of one table, replacing those of an earlier attempt."""
+    for statement in SHORT_ID_SQL:
+        if f"ON {table}\n" in statement or f"ON {table} " in statement:
+            name = statement.split("CREATE TRIGGER ")[1].split()[0]
+            op.execute(f"DROP TRIGGER IF EXISTS {name} ON {table}")
+            op.execute(statement)
+
+
+def upgrade() -> None:
+    _number_users()
+    _commit_step()
+    _number_data_sources()
+    _commit_step()
+    _begin_step()
+    # Catalog-only: no default, so existing rows are not rewritten. New writes fill them.
+    op.add_column("series_sample", sa.Column("user_short_id", sa.Integer(), nullable=True), if_not_exists=True)
+    op.add_column("series_sample", sa.Column("source_short_id", sa.SmallInteger(), nullable=True), if_not_exists=True)
+    op.add_column("series_sample", sa.Column("type_short_id", sa.SmallInteger(), nullable=True), if_not_exists=True)
+    _create_short_id_sql("series_sample")
+
+
+def _number_users() -> None:
+    _begin_step()
+    for statement in SHORT_ID_SQL:
+        if "CREATE OR REPLACE FUNCTION" in statement:
+            op.execute(statement)
+    op.add_column(
+        "instance_settings",
+        sa.Column("issued_user_short_ids", sa.BigInteger(), server_default=sa.text("0"), nullable=False),
+        if_not_exists=True,
+    )
+    op.add_column("user", sa.Column("short_id", sa.Integer(), nullable=True), if_not_exists=True)
+    op.add_column(
+        "user",
+        sa.Column("issued_source_short_ids", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        if_not_exists=True,
+    )
+    op.drop_constraint("uq_user_short_id", "user", type_="unique", if_exists=True)
+    _create_short_id_sql('"user"')
+    op.execute("""
+        UPDATE "user" u SET short_id = nth_short_id(numbered.n, 2147483647)
+        FROM (SELECT id, row_number() OVER (ORDER BY created_at, id) - 1 AS n FROM "user") numbered
+        WHERE u.id = numbered.id
+    """)
+    op.execute("""
+        INSERT INTO instance_settings (id, issued_user_short_ids) SELECT 1, count(*) FROM "user"
+        ON CONFLICT (id) DO UPDATE SET issued_user_short_ids = excluded.issued_user_short_ids
+    """)
+    op.alter_column("user", "short_id", nullable=False)
+    op.create_unique_constraint("uq_user_short_id", "user", ["short_id"])
+
+
+def _number_data_sources() -> None:
+    _begin_step()
+    # The counters are updated below. Deleting a user locks its row and then its sources, so the rows go first here
+    # too; an import's foreign key check still passes.
+    op.execute('SELECT count(*) FROM (SELECT 1 FROM "user" ORDER BY id FOR NO KEY UPDATE) locked')
+    op.add_column("data_source", sa.Column("short_id", sa.SmallInteger(), nullable=True), if_not_exists=True)
     users_over, most = (
         op.get_bind()
         .execute(
@@ -89,31 +159,8 @@ def upgrade() -> None:
             " the short ids this upgrade numbers them with can hold. Merge or delete their duplicate data sources,"
             " then upgrade again."
         )
-    op.add_column(
-        "instance_settings",
-        sa.Column("issued_user_short_ids", sa.BigInteger(), server_default=sa.text("0"), nullable=False),
-    )
-    op.add_column("user", sa.Column("short_id", sa.Integer(), nullable=True))
-    op.add_column(
-        "user", sa.Column("issued_source_short_ids", sa.Integer(), server_default=sa.text("0"), nullable=False)
-    )
-    op.add_column("data_source", sa.Column("short_id", sa.SmallInteger(), nullable=True))
-    # Catalog-only: no default, so existing rows are not rewritten. New writes fill them.
-    op.add_column("series_sample", sa.Column("user_short_id", sa.Integer(), nullable=True))
-    op.add_column("series_sample", sa.Column("source_short_id", sa.SmallInteger(), nullable=True))
-    op.add_column("series_sample", sa.Column("type_short_id", sa.SmallInteger(), nullable=True))
-    # The triggers fire on inserts and on moves to another source or type; the backfill below does neither
-    for statement in SHORT_ID_SQL:
-        op.execute(statement)
-    op.execute("""
-        UPDATE "user" u SET short_id = nth_short_id(numbered.n, 2147483647)
-        FROM (SELECT id, row_number() OVER (ORDER BY created_at, id) - 1 AS n FROM "user") numbered
-        WHERE u.id = numbered.id
-    """)
-    op.execute("""
-        INSERT INTO instance_settings (id, issued_user_short_ids) SELECT 1, count(*) FROM "user"
-        ON CONFLICT (id) DO UPDATE SET issued_user_short_ids = excluded.issued_user_short_ids
-    """)
+    op.drop_constraint("uq_data_source_user_short_id", "data_source", type_="unique", if_exists=True)
+    _create_short_id_sql("data_source")
     op.execute("""
         UPDATE data_source d SET short_id = nth_short_id(numbered.n, 32767)
         FROM (
@@ -126,9 +173,6 @@ def upgrade() -> None:
         FROM (SELECT user_id, count(*) AS total FROM data_source GROUP BY user_id) sources
         WHERE u.id = sources.user_id
     """)
-
-    op.alter_column("user", "short_id", nullable=False)
-    op.create_unique_constraint("uq_user_short_id", "user", ["short_id"])
     op.alter_column("data_source", "short_id", nullable=False)
     op.create_unique_constraint("uq_data_source_user_short_id", "data_source", ["user_id", "short_id"])
 
