@@ -35,6 +35,11 @@ def small_batches(mocker: MockerFixture) -> None:
     mocker.patch.object(task, "REST_PER_BATCH", 0)
 
 
+@pytest.fixture(autouse=True)
+def rewrite_enabled(mocker: MockerFixture) -> None:
+    mocker.patch.object(task.settings, "series_short_ids_rewrite_enabled", True)
+
+
 def stored_before_short_ids(db: Session, user: User, device: str, count: int) -> None:
     """Samples written, then stripped of their short ids as rows stored before the release are."""
     samples = [
@@ -255,6 +260,18 @@ class TestTask:
         assert not DataMigrationRepository().is_completed(db, task.MIGRATION)
 
     @pytest.mark.usefixtures("queued")
+    def test_nothing_is_rewritten_until_the_setting_is_on(
+        self, db: Session, queued: MagicMock, mocker: MockerFixture
+    ) -> None:
+        mocker.patch.object(task.settings, "series_short_ids_rewrite_enabled", False)
+        rewrite = mocker.patch.object(task, "rewrite")
+
+        assert task.rewrite_series_short_ids() == {"skipped": "disabled"}
+
+        rewrite.assert_not_called()
+        queued.assert_not_called()
+        assert not DataMigrationRepository().is_completed(db, task.STARTED)
+
     def test_a_second_run_waits_for_the_first(self) -> None:
         holder = redis_lock.acquire(task._LOCK_KEY, 60)
         try:

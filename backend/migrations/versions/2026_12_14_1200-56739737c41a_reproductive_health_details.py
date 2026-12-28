@@ -5,7 +5,10 @@ Revises: db81d1e482af
 
 Reproductive health entries from the mobile SDKs are event records keyed by their
 external id, like meals: a flow and a mucus entry of one day share their interval.
-The two partial unique indexes on event_record switch from `meal` alone to both categories.
+Two partial unique indexes on event_record cover both categories, beside the two for `meal` alone.
+
+Fork: the release before still names the `meal` ones in its upserts and runs while a deploy rolls out, so they
+stay (RHISE-10888). Until 3d9c51f0a7e2 drops them, two entries of one source that share an interval are refused.
 """
 
 from typing import Sequence, Union
@@ -25,6 +28,7 @@ _TIME_COLUMNS = ["data_source_id", "start_datetime", "end_datetime"]
 _EXTERNAL_ID_COLUMNS = ["data_source_id", "external_id"]
 _TIME = "ix_event_record_source_time"
 _TIME_TMP = "ix_event_record_source_time_tmp"
+_TIME_NEW = "ix_event_record_source_time_new"
 _KEYED_EXTERNAL_ID = "ix_event_record_source_external_id"
 _MEAL_EXTERNAL_ID = "ix_event_record_meal_source_external_id"
 
@@ -79,9 +83,10 @@ def upgrade() -> None:
     )
 
     with op.get_context().autocommit_block():
+        # Production's role cancels a statement after 30 s, and a concurrent build waits for every open transaction.
+        op.execute("SET statement_timeout = '15min'")
         _build_index(_KEYED_EXTERNAL_ID, _EXTERNAL_ID_COLUMNS, _KEYED)
-        _drop_index(_MEAL_EXTERNAL_ID)
-        _replace_time_index(_TIME_KEYED)
+        _build_index(_TIME_NEW, _TIME_COLUMNS, _TIME_KEYED)
 
 
 def downgrade() -> None:
@@ -91,6 +96,8 @@ def downgrade() -> None:
     op.drop_table("reproductive_health_details", if_exists=True)
 
     with op.get_context().autocommit_block():
+        # Already there unless the database was upgraded before the fork kept them
         _replace_time_index("category <> 'meal'")
         _build_index(_MEAL_EXTERNAL_ID, _EXTERNAL_ID_COLUMNS, "category = 'meal'")
         _drop_index(_KEYED_EXTERNAL_ID)
+        _drop_index(_TIME_NEW)

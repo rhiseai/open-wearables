@@ -1,4 +1,6 @@
-"""series sample drop is_daily_total
+"""series sample: no day values left behind is_daily_total
+
+Fork: the column stays until every writer runs without it (RHISE-10888); a later migration drops it.
 
 Revision ID: 020b44b2a5a2
 Revises: bad2e0ed50a3
@@ -33,7 +35,7 @@ def upgrade() -> None:
     ).scalar()
     if has_samples and done < len(_MOVES_DAY_VALUES):
         raise RuntimeError(
-            "series_sample still holds day values marked by is_daily_total, which this upgrade drops. Upgrade to 0.11"
+            "series_sample still holds day values marked by is_daily_total, which this release ignores. Upgrade to 0.11"
             " first and wait until its aggregate backfill has moved them (data_migration rows"
             f" {' and '.join(_MOVES_DAY_VALUES)}), then upgrade again."
         )
@@ -59,11 +61,7 @@ def upgrade() -> None:
             """),
             {"sources": list(skipped)},
         )
-    # Catalog-only: the column's bytes stay in existing rows until they are rewritten.
-    op.execute("SET LOCAL lock_timeout = '5s'")
-    op.drop_column("series_sample", "is_daily_total")
 
 
 def downgrade() -> None:
-    op.execute("SET LOCAL lock_timeout = '5s'")
-    op.add_column("series_sample", sa.Column("is_daily_total", sa.Boolean(), nullable=True))
+    pass
