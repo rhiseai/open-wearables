@@ -1,7 +1,7 @@
 """Tests for deleting the outgoing webhook payloads of a deleted user from Svix."""
 
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, create_autospec, patch
 from uuid import uuid4
 
@@ -9,7 +9,15 @@ import pytest
 from celery.exceptions import Retry
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
-from svix.api import BulkExpungeContentsOut, BulkExpungeStatus, ListResponseMessageOut, Message, MessageOut, Svix
+from svix.api import (
+    BulkExpungeContentsOut,
+    BulkExpungeStatus,
+    ListResponseMessageOut,
+    Message,
+    MessageListOptions,
+    MessageOut,
+    Svix,
+)
 from svix.api.errors.http_error import HttpError
 
 from app.integrations.celery.tasks.delete_user_webhook_payloads_task import delete_user_webhook_payloads
@@ -42,6 +50,7 @@ class TestDeleteUserMessagePayloads:
         mock_client.message.list.side_effect = [
             _page(["msg_1", "msg_2"], done=False, iterator="it_1"),
             _page(["msg_3"], done=True),
+            *[_page([], done=True)] * 89,
         ]
         mock_client.message.bulk_expunge_content.return_value = BulkExpungeContentsOut(
             results={
@@ -61,6 +70,33 @@ class TestDeleteUserMessagePayloads:
         assert second_opts.iterator == "it_1"
         sent = mock_client.message.bulk_expunge_content.call_args.args[1]
         assert sent.ids == ["msg_1", "msg_2", "msg_3"]
+
+    def test_asks_for_one_day_at_a_time_and_misses_no_message(self, mock_client: MagicMock) -> None:
+        now = datetime.now(UTC)
+        ages = [timedelta(0), timedelta(hours=1), *(timedelta(days=day) for day in range(1, 90))]
+        sent_at = {f"msg_{i}": now - age for i, age in enumerate(ages)}
+        # Svix's clock can run ahead of ours.
+        sent_at["msg_ahead"] = now + timedelta(minutes=5)
+        spans: list[timedelta] = []
+
+        def list_window(_app_id: str, options: MessageListOptions) -> ListResponseMessageOut:
+            assert options.after is not None
+            spans.append((options.before or now) - options.after)
+            found = [
+                msg_id
+                for msg_id, at in sent_at.items()
+                if at > options.after and (options.before is None or at < options.before)
+            ]
+            return _page(found, done=True)
+
+        mock_client.message.list.side_effect = list_window
+        mock_client.message.bulk_expunge_content.return_value = BulkExpungeContentsOut(results={})
+
+        svix_service.delete_user_message_payloads("app_1", uuid4())
+
+        asked = [msg_id for c in mock_client.message.bulk_expunge_content.call_args_list for msg_id in c.args[1].ids]
+        assert sorted(asked) == sorted(sent_at)
+        assert max(spans) <= timedelta(days=1, minutes=2)
 
     def test_batches_bulk_delete(self, mock_client: MagicMock) -> None:
         ids = [f"msg_{i}" for i in range(250)]
