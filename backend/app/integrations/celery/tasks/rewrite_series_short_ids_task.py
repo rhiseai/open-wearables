@@ -10,6 +10,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import Connection, event, text
 from sqlalchemy.orm import Session, SessionTransaction
 
+from app.config import settings
 from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
 from app.integrations import redis_lock
@@ -66,6 +67,8 @@ class RewriteState:
 def rewrite_series_short_ids() -> dict:
     """Fill short ids for a few minutes, then queue the next run until every source is done. Beat queues it every
     15 minutes too, so a lost run picks up again; one run at a time."""
+    if not settings.series_short_ids_rewrite_enabled:
+        return {"skipped": "disabled"}
     token = redis_lock.acquire(_LOCK_KEY, _LOCK_TTL_SECONDS)
     if token is None:
         return {"skipped": "previous_run_in_progress"}

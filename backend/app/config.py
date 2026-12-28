@@ -176,6 +176,11 @@ class Settings(BaseSettings):
     ow_scores_enabled: bool = False
     score_backfill_days: int = 30  # How far back the extension's missing-score queries look
 
+    # Fills the short ids of samples stored before they existed, which rewrites every row of series_sample.
+    # Nothing reads them yet. Off by default in this fork: production holds 1.6 billion samples, so the rewrite
+    # is started on its own, watched, and not by a release.
+    series_short_ids_rewrite_enabled: bool = False
+
     # SYNC RUN TRACKING
     sync_run_tracking_enabled: bool = True
     # Persist live runs too. WARNING: space-consuming — one row per webhook and per SDK

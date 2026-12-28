@@ -1,4 +1,6 @@
-"""series sample drop external_id
+"""series sample: no Garmin epoch left to be found by external_id
+
+Fork: the column stays until every writer runs without it (RHISE-10888); a later migration drops it.
 
 Revision ID: 67de921ac7cd
 Revises: 5d2f8a91c3e6
@@ -21,7 +23,6 @@ _EPOCH_WINDOWS = "aggregate_backfill:garmin_epoch_windows"
 
 
 def upgrade() -> None:
-    op.execute("SET LOCAL lock_timeout = '5s'")
     bind = op.get_bind()
     has_garmin_samples = bind.execute(
         sa.text("""
@@ -36,14 +37,11 @@ def upgrade() -> None:
     ).scalar()
     if has_garmin_samples and not done:
         raise RuntimeError(
-            "series_sample still holds Garmin epochs without their window, found by the external_id this upgrade drops."
+            "series_sample still holds Garmin epochs without their window, found by the ignored external_id."
             " Upgrade to 0.11 first and wait until its aggregate backfill has set them"
             f" (data_migration row {_EPOCH_WINDOWS}), then upgrade again."
         )
-    # Catalog-only: the column's bytes stay in existing rows until they are rewritten.
-    op.drop_column("series_sample", "external_id")
 
 
 def downgrade() -> None:
-    op.execute("SET LOCAL lock_timeout = '5s'")
-    op.add_column("series_sample", sa.Column("external_id", sa.String(length=100), nullable=True))
+    pass
