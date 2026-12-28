@@ -519,8 +519,12 @@ class DataSourceRepository(
         db_session: DbSession,
         user_id: UUID,
         provider: ProviderName,
+        *,
+        commit: bool = True,
     ) -> int:
         """Delete all of a user's data for a single provider.
+
+        With ``commit=False`` the caller commits it together with what replaces the data.
 
         Deletes the user's health_score rows for the provider (some are not linked to
         a data_source), then the data_source rows. ON DELETE CASCADE on the data_source
@@ -542,5 +546,6 @@ class DataSourceRepository(
             ),
         )
         data_type_coverage_repository.delete_for_provider(db_session, user_id, provider)
-        db_session.commit()
+        if commit:
+            db_session.commit()
         return result.rowcount
