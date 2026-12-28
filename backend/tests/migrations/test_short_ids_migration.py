@@ -14,30 +14,28 @@ from app.integrations.celery.tasks import rewrite_series_short_ids_task as rewri
 from app.repositories.data_migration_repository import DataMigrationRepository
 from tests.utils.migrations import load_migration
 
+migration = load_migration("2026_12_21_1200-0b1e044e76aa_short_ids.py")
 fill_migration = load_migration("2026_12_23_1200-bc7919069555_series_sample_fill_short_ids.py")
-STEPS = (
-    load_migration("2026_12_21_1000-c4a1f7d20e58_series_sample_short_id_columns.py"),
-    load_migration("2026_12_21_1100-d5b2e8f31a69_user_short_ids.py"),
-    load_migration("2026_12_21_1200-0b1e044e76aa_short_ids.py"),
-    fill_migration,
-)
 
 Step = Callable[[Callable[[], None]], None]
 _START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def downgrade() -> None:
-    for migration in reversed(STEPS):
-        migration.downgrade()
+    fill_migration.downgrade()
+    migration.downgrade()
 
 
 def upgrade() -> None:
-    for migration in STEPS:
-        migration.upgrade()
+    migration.upgrade()
+    fill_migration.upgrade()
 
 
 @pytest.fixture
-def run(db: Session) -> Step:
+def run(db: Session, monkeypatch: pytest.MonkeyPatch) -> Step:
+    # A test runs in one transaction that is rolled back, so the steps are not committed here
+    monkeypatch.setattr(migration, "_commit_step", lambda: None)
+
     def _run(step: Callable[[], None]) -> None:
         with Operations.context(MigrationContext.configure(connection=db.connection())):
             step()
@@ -117,21 +115,39 @@ class TestShortIdsMigration:
 _CHANGED_TABLE = re.compile(r'(?:ALTER TABLE|CREATE TRIGGER .*? ON|LOCK TABLE) "?(\w+)', re.DOTALL)
 
 
-class TestLocks:
-    def test_a_step_changes_one_of_the_tables_an_import_writes(self, db: Session, run: Step) -> None:
-        """An import locks these tables in any order, so a migration that locks two of them deadlocks with it."""
+class TestSteps:
+    def test_each_step_changes_one_of_the_tables_an_import_writes(
+        self, db: Session, run: Step, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An import locks these tables in any order, so a step that locks two of them deadlocks with it."""
         run(downgrade)
-        changed: list[set[str]] = []
+        changed: list[set[str]] = [set()]
+        monkeypatch.setattr(migration, "_commit_step", lambda: changed.append(set()))
 
         def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
             changed[-1].update(_CHANGED_TABLE.findall(statement))
 
         event.listen(db.connection(), "before_cursor_execute", record)
-        for migration in STEPS:
-            changed.append(set())
-            run(migration.upgrade)
+        run(migration.upgrade)
 
-        assert changed == [{"series_sample"}, {"instance_settings", "user"}, {"data_source"}, {"series_sample"}]
+        assert changed == [{"instance_settings", "user"}, {"data_source"}, {"series_sample"}]
+        run(fill_migration.upgrade)
+
+    def test_an_upgrade_that_failed_after_a_committed_step_runs_again(self, db: Session, run: Step) -> None:
+        run(downgrade)
+        user_id = old_user(db, 1)
+        source_id = old_source(db, user_id, 2)
+        run(migration._number_users)
+        run(migration._number_data_sources)
+        later = old_user(db, 0)
+
+        run(upgrade)
+
+        users = db.execute(text('SELECT short_id FROM "user" ORDER BY short_id')).scalars().all()
+        assert users == list(range(len(users)))
+        assert short_id(db, "user", later) < short_id(db, "user", user_id)
+        assert short_id(db, "data_source", source_id) == 0
+        assert short_id(db, "data_source", old_source(db, user_id, 3)) == 1
 
 
 def rewrite_recorded(db: Session) -> None:

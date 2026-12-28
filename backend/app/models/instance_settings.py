@@ -24,7 +24,7 @@ class InstanceSettings(BaseDbModel):
     - app_health_types: SDK health data types the Connect app asks a phone for; null asks for
       every type the app knows.
     - app_sync_days_back: how many days of history the app's first sync reads; null reads all of it.
-    - issued_user_short_ids: how many user short ids were handed out (migration d5b2e8f31a69).
+    - issued_user_short_ids: how many user short ids were handed out (migration 0b1e044e76aa).
     """
 
     __tablename__ = "instance_settings"

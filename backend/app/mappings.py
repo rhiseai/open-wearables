@@ -30,7 +30,7 @@ json_object = Annotated[dict[str, Any], mapped_column(JSONB)]
 int_zero = Annotated[int, mapped_column(server_default=text("0"))]
 bigint_zero = Annotated[int, mapped_column(BigInteger, server_default=text("0"))]
 smallint = Annotated[int, mapped_column(SmallInteger)]
-# Numbered on insert by a database trigger (migrations d5b2e8f31a69 and 0b1e044e76aa)
+# Numbered on insert by a database trigger (migration 0b1e044e76aa)
 short_id_int = Annotated[int, mapped_column(server_default=FetchedValue())]
 short_id_small = Annotated[int, mapped_column(SmallInteger, server_default=FetchedValue())]
 bool_true = Annotated[bool, mapped_column(server_default=text("true"))]
