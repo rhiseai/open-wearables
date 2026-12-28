@@ -2,6 +2,7 @@ from app.services.providers.apple.coverage import (
     HEALTH_SCORES,
     MEAL_FIELDS,
     MENSTRUAL_CYCLE_FIELDS,
+    REPRODUCTIVE_HEALTH_TYPES,
     SLEEP_FIELDS,
     TIMESERIES,
     WORKOUT_FIELDS,
@@ -42,5 +43,6 @@ class AppleStrategy(BaseProviderStrategy):
             sleep_fields=SLEEP_FIELDS,
             menstrual_cycle_fields=MENSTRUAL_CYCLE_FIELDS,
             meal_fields=MEAL_FIELDS,
+            reproductive_health_types=REPRODUCTIVE_HEALTH_TYPES,
             health_scores=HEALTH_SCORES,
         )

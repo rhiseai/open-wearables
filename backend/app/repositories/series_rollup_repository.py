@@ -2,11 +2,14 @@ from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import Row, text
+from sqlalchemy import Row, select, text
 
+from app.constants.sdk_providers import SDK_PROVIDERS
 from app.database import DbSession
-from app.models import EventRecordAggregate, SeriesAggregate
+from app.models import DataSource, EventRecordAggregate, SeriesAggregate
 from app.repositories.aggregate_repository import AggregateRepository
+from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.event_record_repository import EventRecordRepository
 from app.repositories.local_day import (
     OFFSET_REACH,
     every_series_type_sql,
@@ -22,6 +25,7 @@ from app.schemas.enums import (
     ComputedBy,
     EventCategory,
     PeriodKind,
+    ProviderName,
     get_series_type_id,
 )
 from app.schemas.model_crud.activities import CalendarPeriod
@@ -47,7 +51,7 @@ _DAY_STATS = text(f"""
         FROM series_sample s
         WHERE s.data_source_id = :source_id AND {every_series_type_sql("s")}
             AND s.recorded_at >= :lo AND s.recorded_at < :hi
-            AND s.is_daily_total IS NOT TRUE AND {_SAMPLE_DAY} = ANY(:days)
+            AND {_SAMPLE_DAY} = ANY(:days)
         GROUP BY 1, 2
     )
     SELECT g.*,
@@ -69,6 +73,7 @@ _DELETE_DAYS = text("""
 """)
 
 # Locked before their rows are touched: a session deleted meanwhile would otherwise deadlock with the rollup.
+# Taken under the user's sleep lock (roll_up), as sleep writers lock these rows in another order.
 _SESSIONS = text(f"""
     SELECT id,
         coalesce({local_day_sql("event_record", _TIMEZONE, "start_datetime")}
@@ -89,7 +94,7 @@ _SESSION_STATS = text(f"""
         FROM series_sample s
         WHERE s.data_source_id = er.data_source_id
             AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
-            AND s.is_daily_total IS NOT TRUE AND {every_series_type_sql("s")}
+            AND {every_series_type_sql("s")}
         GROUP BY 1
     ) stats
     WHERE er.id = ANY(:record_ids)
@@ -148,7 +153,12 @@ class SeriesRollupRepository:
 
         Days before ``frozen_before`` and sessions started before it have lost their samples to retention,
         so they are never recomputed: they only gain rows they lack, from whatever samples came late.
+
+        An SDK source is held under the lock of range replacement until the caller commits, so a day replaced
+        meanwhile doesn't get back the summary of the samples it lost. Every source is held under its user's
+        sleep lock first, the lock sleep writers take before they lock the sessions this rolls up.
         """
+        self._lock_source_writers(db_session, source_id)
         written = 0
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
@@ -156,6 +166,22 @@ class SeriesRollupRepository:
             written += self._roll_up_days(db_session, source_id, run, lo, hi, frozen_before)
             self._roll_up_sessions(db_session, source_id, lo, hi, frozen_before)
         return written
+
+    @staticmethod
+    def _lock_source_writers(db_session: DbSession, source_id: UUID) -> None:
+        """Take the user's locks the source's writers hold, in the order they take them: sleep, then sources.
+
+        A sleep writer locks the sessions it merges in start order (FOR UPDATE) under the sleep lock, while
+        _SESSIONS locks a month of sessions in id order: without the sleep lock the two orders deadlock.
+        """
+        owner = db_session.execute(
+            select(DataSource.user_id, DataSource.provider).where(DataSource.id == source_id)
+        ).one_or_none()
+        if owner is None:
+            return
+        EventRecordRepository.lock_sleep_user(db_session, owner.user_id)
+        if (provider := ProviderName(owner.provider)).value in SDK_PROVIDERS:
+            DataSourceRepository.lock_users(db_session, provider, {owner.user_id})
 
     def sources(self, db_session: DbSession, after: UUID, limit: int) -> list[UUID]:
         """Data sources in id order, ``limit`` at a time after ``after``."""

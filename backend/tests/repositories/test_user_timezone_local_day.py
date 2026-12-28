@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.integrations.celery.tasks.fill_missing_sleep_scores_task import _MISSING_SCORES_QUERY
 from app.integrations.rollup_queue import pop_dirty_days
 from app.models import HealthScore, SeriesAggregate, SeriesSample, User
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
@@ -22,7 +21,6 @@ from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.repositories.series_rollup_repository import SeriesRollupRepository
 from app.schemas.enums import ComputedBy, HealthScoreCategory, ProviderName, SeriesType
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
-from app.services.event_record_service import event_record_service
 from tests.factories import (
     ApiKeyFactory,
     DataPointSeriesFactory,
@@ -190,48 +188,6 @@ class TestSummaries:
         nights = self._get(client, "summaries/sleep", user, params)["data"]
 
         assert [n["date"] for n in nights] == ["2025-12-27"]
-
-
-class TestSleepScores:
-    @staticmethod
-    def _night(user: User) -> object:
-        source = DataSourceFactory(user=user, provider=ProviderName.APPLE, source="apple")
-        record = EventRecordFactory(
-            mapping=source,
-            category="sleep",
-            type_="sleep_session",
-            start_datetime=datetime(2025, 12, 26, 14, tzinfo=timezone.utc),  # 18:00 in Dubai
-            end_datetime=DUBAI_NIGHT,  # 01:30 on the 27th in Dubai
-        )
-        SleepDetailsFactory(event_record=record, sleep_total_duration_minutes=420, is_nap=False)
-        return record
-
-    @pytest.mark.parametrize(
-        ("user_timezone", "wake"), [("Asia/Dubai", date(2025, 12, 27)), (None, date(2025, 12, 26))]
-    )
-    def test_the_score_is_on_the_local_wake_day(self, db: Session, user_timezone: str | None, wake: date) -> None:
-        user = UserFactory(timezone=user_timezone)
-        record = self._night(user)
-        db.commit()
-
-        event_record_service.mark_sleep_naps_after_write(db, user.id, record)
-
-        score = db.query(HealthScore).filter(HealthScore.provider == ProviderName.INTERNAL).one()
-        assert score.recorded_at.date() == wake
-        assert score.zone_offset is None
-
-    def test_the_fill_task_finds_the_local_wake_day(self, db: Session) -> None:
-        user = UserFactory(timezone="Asia/Dubai")
-        self._night(user)
-        db.flush()
-
-        rows = db.execute(
-            _MISSING_SCORES_QUERY, {"cutoff": datetime(2025, 1, 1, tzinfo=timezone.utc), "user_id": user.id}
-        )
-
-        assert [(row.wake_date, row.local_end_datetime) for row in rows] == [
-            (date(2025, 12, 27), datetime(2025, 12, 27, 1, 30, tzinfo=timezone.utc))
-        ]
 
 
 class TestRecoveryScores:

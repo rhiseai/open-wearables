@@ -24,7 +24,9 @@ from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import SdkConnectionOutcome
 from app.schemas.model_crud.user_management import UserConnectionCreate, UserConnectionUpdate
+from app.utils.token_encryption import ENCRYPTED_PREFIX, ENCRYPTION_DELAY
 from tests.factories import UserConnectionFactory, UserFactory
+from tests.utils.provider_tokens import raw_tokens, upgraded_ago
 
 
 class TestUserConnectionRepository:
@@ -321,6 +323,26 @@ class TestUserConnectionRepository:
         assert result is not None
         assert result.status == ConnectionStatus.REVOKED
         assert connection.status == ConnectionStatus.REVOKED
+
+    @pytest.mark.parametrize(("rejected", "revoked"), [("dead_refresh", True), ("consumed_refresh", False)])
+    def test_revoke_if_refresh_token_matches_reads_encrypted_tokens(
+        self, db: Session, connection_repo: UserConnectionRepository, rejected: str, revoked: bool
+    ) -> None:
+        """Every encryption of a token differs, so the stored one has to be decrypted to be compared."""
+        upgraded_ago(db, ENCRYPTION_DELAY + timedelta(minutes=1))
+        connection = UserConnectionFactory(
+            provider="whoop", refresh_token="dead_refresh", status=ConnectionStatus.ACTIVE
+        )
+        db.flush()
+        _, stored = raw_tokens(db, connection.id)
+        assert stored is not None
+        assert stored.startswith(ENCRYPTED_PREFIX)
+
+        result = connection_repo.revoke_if_refresh_token_matches(db, connection.user_id, "whoop", rejected)
+
+        assert (result is not None) is revoked
+        db.expire_all()
+        assert connection.status == (ConnectionStatus.REVOKED if revoked else ConnectionStatus.ACTIVE)
 
     def test_revoke_if_refresh_token_matches_skips_rotated_token(
         self,

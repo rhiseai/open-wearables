@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import create_autospec, patch
 from uuid import UUID, uuid4
 
+from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
@@ -487,6 +488,34 @@ class TestEnsureSdkConnection:
         assert emit.call_count == 1
         assert emit.call_args.kwargs["connected_at"] == first.created_at.isoformat()
 
+    def test_connection_created_by_concurrent_batch_is_reused(self, db: Session, mocker: MockerFixture) -> None:
+        """A first batch that loses the insert to another batch of the same user must not fail."""
+        user = UserFactory()
+        concurrent = UserConnectionFactory(user=user, provider="health_connect", status=ConnectionStatus.ACTIVE)
+        # The lookup ran just before the other batch committed its connection.
+        mocker.patch.object(user_connection_service.crud, "get_by_user_and_provider", side_effect=[None, concurrent])
+        emit = mocker.patch("app.services.user_connection_service.on_connection_created", autospec=True)
+
+        connection = user_connection_service.ensure_sdk_connection(db, user.id, "health_connect")
+
+        assert connection.id == concurrent.id
+        emit.assert_not_called()
+
+    def test_concurrent_connection_revoked_before_it_is_read_is_reactivated(
+        self, db: Session, mocker: MockerFixture
+    ) -> None:
+        """A disconnect can land between the lost insert and the read; the batch reactivates it as usual."""
+        user = UserFactory()
+        revoked = UserConnectionFactory(user=user, provider="health_connect", status=ConnectionStatus.REVOKED)
+        mocker.patch.object(user_connection_service.crud, "get_by_user_and_provider", side_effect=[None, revoked])
+        emit = mocker.patch("app.services.user_connection_service.on_connection_created", autospec=True)
+
+        connection = user_connection_service.ensure_sdk_connection(db, user.id, "health_connect")
+
+        assert connection.id == revoked.id
+        assert connection.status == ConnectionStatus.ACTIVE
+        emit.assert_called_once()
+
 
 class TestUserConnectionServiceDeregisterFromProvider:
     """Deregistration must use a valid token, refreshing a stale one first."""
@@ -558,7 +587,7 @@ class TestUserConnectionServiceDeregisterFromProvider:
         assert connection.status == ConnectionStatus.ACTIVE
 
 
-class TestHistoricalStartOnConnect:
+class TestReconnectGapStart:
     """On reconnect only the gap since the last sync is backfilled."""
 
     def _hold_data(self, user_id: UUID, provider: str, db: Session) -> None:
@@ -581,35 +610,16 @@ class TestHistoricalStartOnConnect:
         self._hold_data(user.id, "oura", db)
         last = datetime.now(timezone.utc) - timedelta(days=5)
 
-        with patch("app.services.user_connection_service.settings.pull_sync_lookback", timedelta(days=1)):
-            start = user_connection_service.historical_start_on_connect(db, user.id, "oura", last, days=90)
-
-        assert start == last - timedelta(days=1)
-
-    def test_gap_longer_than_window_is_clamped(self, db: Session) -> None:
-        user = UserFactory()
-        self._hold_data(user.id, "oura", db)
-        last = datetime.now(timezone.utc) - timedelta(days=200)
-
-        before = datetime.now(timezone.utc)
-        start = user_connection_service.historical_start_on_connect(db, user.id, "oura", last, days=90)
-
-        assert before - timedelta(days=90) <= start <= datetime.now(timezone.utc) - timedelta(days=90)
+        assert user_connection_service.reconnect_gap_start(db, user.id, "oura", last) == last
 
     def test_no_held_data_uses_full_window(self, db: Session) -> None:
         user = UserFactory()
         self._hold_data(user.id, "whoop", db)
         last = datetime.now(timezone.utc) - timedelta(days=5)
 
-        before = datetime.now(timezone.utc)
-        start = user_connection_service.historical_start_on_connect(db, user.id, "oura", last, days=90)
-
-        assert before - timedelta(days=90) <= start <= datetime.now(timezone.utc) - timedelta(days=90)
+        assert user_connection_service.reconnect_gap_start(db, user.id, "oura", last) is None
 
     def test_first_connect_uses_full_window(self, db: Session) -> None:
         user = UserFactory()
 
-        before = datetime.now(timezone.utc)
-        start = user_connection_service.historical_start_on_connect(db, user.id, "oura", None, days=90)
-
-        assert before - timedelta(days=90) <= start <= datetime.now(timezone.utc) - timedelta(days=90)
+        assert user_connection_service.reconnect_gap_start(db, user.id, "oura", None) is None

@@ -172,15 +172,27 @@ jobs:
             echo "::error::ow-backend has no capacity-provider strategy"
             exit 1
           fi
-          TASK_ARN=$(aws ecs run-task \
-            --cluster "${ECS_CLUSTER}" \
-            --task-definition "${MIGRATOR_TASK_DEFINITION}" \
-            --capacity-provider-strategy "${CAPACITY_PROVIDER_STRATEGY}" \
-            --network-configuration "${NET_CFG}" \
-            --query 'tasks[0].taskArn' --output text)
-          echo "Started migrator task: ${TASK_ARN}"
+          # A migration gives up on a table lock after 5 s so that it never queues the app behind it, and a sync
+          # can hold one longer (the release of 2026-12-07 failed so). It rolls back, so it is run again.
+          for attempt in 1 2 3 4 5; do
+            TASK_ARN=$(aws ecs run-task \
+              --cluster "${ECS_CLUSTER}" \
+              --task-definition "${MIGRATOR_TASK_DEFINITION}" \
+              --capacity-provider-strategy "${CAPACITY_PROVIDER_STRATEGY}" \
+              --network-configuration "${NET_CFG}" \
+              --query 'tasks[0].taskArn' --output text)
+            echo "Started migrator task (attempt ${attempt}): ${TASK_ARN}"
+            aws ecs wait tasks-stopped --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}"
+            EXIT_CODE=$(aws ecs describe-tasks \
+              --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}" \
+              --query 'tasks[0].containers[0].exitCode' --output text)
+            if [ "${EXIT_CODE}" = "0" ]; then break; fi
+            # Only a lock is worth another attempt; any other failure stands.
+            aws logs tail /ecs/ow-migrator --since 15m --region "${AWS_REGION}" > migrator.log || true
+            grep -F "${TASK_ARN##*/}" migrator.log | grep -qE 'LockNotAvailable|DeadlockDetected' || break
+            sleep 20
+          done
           echo "task_arn=${TASK_ARN}" >> "${GITHUB_OUTPUT}"
-          aws ecs wait tasks-stopped --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}"
 
       - name: Verify migration succeeded
         env:
@@ -351,8 +363,6 @@ jobs:
 
       - name: Restrict Lucie webhook subscriptions
         id: run
-        env:
-          SVIX_JWT_SECRET: ${{ secrets.SVIX_JWT_SECRET }}
         run: |
           set -euo pipefail
           NET_CFG=$(aws ecs describe-services \
@@ -383,17 +393,17 @@ jobs:
           CONTAINER_NAME=$(aws ecs describe-task-definition \
             --task-definition "${TASK_DEF}" \
             --query 'taskDefinition.containerDefinitions[0].name' --output text)
+          # The task definition reads SVIX_JWT_SECRET from Secrets Manager; an
+          # override here would show the key in the ECS task description.
           OVERRIDES=$(jq -cn \
             --arg name "${CONTAINER_NAME}" \
-            --arg svix_jwt_secret "${SVIX_JWT_SECRET}" \
             --arg svix_server_url "${SVIX_SERVER_URL}" \
             '{containerOverrides:[{
               name:$name,
               command:["uv","run","python","scripts/configure_lucie_webhook.py"],
               environment:[
                 {name:"OUTGOING_WEBHOOKS_ENABLED",value:"true"},
-                {name:"SVIX_SERVER_URL",value:$svix_server_url},
-                {name:"SVIX_JWT_SECRET",value:$svix_jwt_secret}
+                {name:"SVIX_SERVER_URL",value:$svix_server_url}
               ]
             }]}')
           TASK_ARN=$(aws ecs run-task \

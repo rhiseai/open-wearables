@@ -36,7 +36,7 @@ class TestGarmin247Data:
     """Tests for Garmin247Data class."""
 
     @pytest.fixture
-    def garmin_247(self, db: Session) -> Garmin247Data:
+    def garmin_247(self) -> Garmin247Data:
         """Create Garmin247Data instance for testing."""
         connection_repo = UserConnectionRepository()
         oauth = GarminOAuth(
@@ -567,7 +567,7 @@ class TestGarmin247Data:
 
     @pytest.mark.parametrize(
         "malformed",
-        [{"startTimeInSeconds": "not-a-timestamp"}, {"startTimeOffsetInSeconds": "n/a"}, {"summaryId": 12345}],
+        [{"startTimeInSeconds": "not-a-timestamp"}, {"startTimeOffsetInSeconds": "n/a"}],
     )
     def test_normalize_epochs_skips_only_a_malformed_epoch(
         self, garmin_247: Garmin247Data, mixed_slot_epochs: list[dict[str, Any]], malformed: dict[str, Any]
@@ -961,7 +961,6 @@ class TestGarmin247Data:
         systolic = by_type[SeriesType.blood_pressure_systolic]
         assert systolic.recorded_at == datetime(2026, 6, 16, 21, 0, tzinfo=timezone.utc)
         assert systolic.zone_offset == "-05:00"
-        assert systolic.external_id == "sd60a3665-6a31b950"
 
     def test_build_blood_pressure_samples_missing_timestamp(self, garmin_247: Garmin247Data) -> None:
         """Test _build_blood_pressure_samples returns empty when timestamp is absent."""
@@ -1072,6 +1071,7 @@ class TestGarmin247Data:
             "activityType": "RUNNING",
             "distanceInMeters": 5000,
             "activeKilocalories": 350,
+            "totalElevationGainInMeters": 150.5,
         }
         result = garmin_247._build_activity_record(user_id, activity)
 
@@ -1080,6 +1080,7 @@ class TestGarmin247Data:
         assert record.category == "workout"
         assert record.type == "running"
         assert detail.distance == Decimal("5000")
+        assert detail.total_elevation_gain == Decimal("150.5")
 
     def test_build_activity_record_missing_id(self, garmin_247: Garmin247Data) -> None:
         """Test _build_activity_record returns None for missing activityId."""
@@ -1274,7 +1275,6 @@ class TestGarmin247Data:
 
         assert [sample.series_type for sample in samples] == [SeriesType.skin_temperature_deviation]
         assert float(samples[0].value) == -0.1
-        assert samples[0].external_id == "x60a3665-6abad64b"
 
     def test_a_night_measured_before_midnight_keeps_garmins_own_day(self, garmin_247: Garmin247Data) -> None:
         # Measurement starts at 23:02 local on the 23rd; Garmin calls that night the 24th.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Re-key existing Whoop whole-day strain, energy and steps onto the day the cycle covers.
+"""Re-key existing Whoop whole-day strain onto the day the cycle covers.
 
 All were written with recorded_at = the cycle's start. A Whoop cycle runs from one
 sleep onset to the next, so for anyone who falls asleep before local midnight the start
@@ -94,26 +94,6 @@ _HEALTH_SCORE = _Table(
           AND NOT (components ? 'percent_recorded')
     """,
     key=("user_id", "provider", "category"),
-)
-
-_DATA_POINT_SERIES = _Table(
-    name="series_sample",
-    # Keep the source/metric lookup correlated so it uses the leading columns
-    # of the unique index instead of scanning rows from unrelated providers.
-    candidates="""
-        SELECT sample.*, source.user_id
-        FROM data_source source
-        CROSS JOIN series_type_definition metric
-        CROSS JOIN LATERAL (
-            SELECT id, data_source_id, series_type_definition_id, recorded_at, zone_offset
-            FROM series_sample
-            WHERE data_source_id = source.id AND series_type_definition_id = metric.id
-              AND is_daily_total IS TRUE
-            OFFSET 0
-        ) sample
-        WHERE source.provider = 'whoop' AND metric.code IN ('active_energy', 'total_energy', 'steps')
-    """,
-    key=("data_source_id", "series_type_definition_id"),
 )
 
 
@@ -220,7 +200,7 @@ def _rekey(db: Session, table: _Table, *, dry_run: bool) -> int:
 
 def rekey_whoop_cycle_days(db: Session, *, dry_run: bool) -> int:
     """Re-key Whoop cycle rows onto the day they cover. Does not commit -- caller owns the transaction."""
-    return sum(_rekey(db, table, dry_run=dry_run) for table in (_HEALTH_SCORE, _DATA_POINT_SERIES))
+    return _rekey(db, _HEALTH_SCORE, dry_run=dry_run)
 
 
 def main(dry_run: bool) -> None:

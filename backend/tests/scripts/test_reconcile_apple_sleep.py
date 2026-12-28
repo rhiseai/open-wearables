@@ -67,11 +67,6 @@ def _sleep(source: DataSource, start: datetime, end: datetime, *, stages: bool =
     return record
 
 
-@pytest.fixture(autouse=True)
-def _isolate_scoring(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(script.event_record_service, "_recompute_sleep_scores", MagicMock())
-
-
 def test_required_account_and_date_scope_defaults_to_dry_run() -> None:
     user_id = uuid4()
     args = script.parse_args(["--user-id", str(user_id), "--since", "2026-09-29", "--until", "2026-09-30"])

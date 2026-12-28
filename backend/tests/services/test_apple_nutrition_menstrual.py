@@ -61,7 +61,7 @@ def test_is_menstrual_cycle_start(metadata: object, expected: bool) -> None:
         (SDKMetricType.APPLE_DIETARY_CAFFEINE, SeriesType.dietary_caffeine),
         (SDKMetricType.APPLE_MENSTRUAL_FLOW, SeriesType.menstrual_flow),
         (SDKMetricType.APPLE_MINDFUL_SESSION, SeriesType.mindful_minutes),
-        (SDKMetricType.BASAL_BODY_TEMPERATURE, SeriesType.basal_body_temperature),
+        (SDKMetricType.APPLE_BASAL_BODY_TEMPERATURE, SeriesType.basal_body_temperature),
         (SDKMetricType.APPLE_CERVICAL_MUCUS_QUALITY, SeriesType.cervical_mucus_quality),
         (SDKMetricType.APPLE_OVULATION_TEST_RESULT, SeriesType.ovulation_test_result),
     ],

@@ -53,12 +53,12 @@ test('identifies the app that wrote a session alongside its provider and device'
 	const cards = page.getByRole('article');
 	const autosleep = cards.nth(2).getByTitle('Apple · AutoSleep · iPhone 15', { exact: true });
 	await expect(autosleep.getByText('AutoSleep', { exact: true })).toBeVisible();
-	await expect(autosleep).toContainText(/Apple\s*·\s*AutoSleep\s*·\s*iPhone 15/);
+	await expect(autosleep).toContainText(/Apple\s*·\s*AutoSleep\s*iPhone 15/);
 
 	for (const index of [1, 3]) {
 		const withoutApp = cards.nth(index).getByTitle('Suunto · Suunto 9 Peak', { exact: true });
-		await expect(withoutApp).toContainText(/Suunto\s*·\s*Suunto 9 Peak/);
-		await expect(withoutApp).not.toContainText(/·\s*·/);
+		await expect(withoutApp).toContainText(/Suunto\s*Suunto 9 Peak/);
+		await expect(withoutApp).not.toContainText('·');
 	}
 
 	const longOrigin = cards

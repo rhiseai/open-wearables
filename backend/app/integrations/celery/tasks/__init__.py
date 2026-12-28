@@ -15,8 +15,6 @@ from .close_stale_sync_runs_task import close_stale_sync_runs
 from .delete_user_webhook_payloads_task import delete_user_webhook_payloads
 from .emit_webhook_event_task import emit_webhook_event
 from .extension_events_task import dispatch_extension_events
-from .fill_missing_resilience_scores_task import fill_missing_resilience_scores
-from .fill_missing_sleep_scores_task import fill_missing_sleep_scores
 from .finalize_stale_sleep_task import finalize_stale_sleeps
 from .garmin.backfill_task import (
     start_full_backfill as start_garmin_full_backfill,
@@ -35,10 +33,13 @@ from .process_aws_upload_task import complete_and_process_aws_upload, process_aw
 from .process_sdk_sleep_task import process_sdk_sleep
 from .process_sdk_upload_task import process_sdk_upload
 from .process_xml_upload_task import process_xml_upload
+from .provider_token_encryption_task import apply_provider_token_encryption
 from .provider_webhooks_task import reconcile_provider_webhooks
 from .refresh_dashboard_stats_task import refresh_dashboard_total_data_points
+from .release_app_seat_task import release_app_seat
 from .renew_oura_webhooks_task import renew_oura_webhooks
 from .repair_condensed_series_task import repair_condensed_series
+from .rewrite_series_short_ids_task import rewrite_series_short_ids
 from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
 from .strava_stream_retry_task import retry_strava_stream_ingest
@@ -65,13 +66,11 @@ __all__ = [
     "backfill_data_type_coverage",
     # Apple XML multipart uploads
     "complete_and_process_aws_upload",
-    # Sleep score calculation
-    "fill_missing_sleep_scores",
-    # Resilience score calculation
-    "fill_missing_resilience_scores",
     # Other tasks
     "dispatch_extension_events",
+    "apply_provider_token_encryption",
     "repair_condensed_series",
+    "rewrite_series_short_ids",
     "close_stale_sync_runs",
     "finalize_stale_sleeps",
     "process_sdk_sleep",
@@ -93,4 +92,5 @@ __all__ = [
     "emit_webhook_event",
     "report_webhook_queue_depth",
     "delete_user_webhook_payloads",
+    "release_app_seat",
 ]

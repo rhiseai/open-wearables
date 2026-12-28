@@ -6,10 +6,9 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import event as sa_event
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Query, Session, SessionTransaction
 
-from app.config import settings
 from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days
 from app.models import (
@@ -21,6 +20,7 @@ from app.models import (
     HealthScore,
     MealDetails,
     MenstrualCycleDetails,
+    ReproductiveHealthDetails,
     SeriesSample,
     SleepDetails,
     WorkoutDetails,
@@ -40,8 +40,8 @@ from app.repositories.local_day import stored_timezone
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     EventCategory,
-    HealthScoreCategory,
     ProviderName,
+    ReproductiveHealthType,
     SeriesType,
     SourceSelection,
     get_series_type_unit,
@@ -54,6 +54,7 @@ from app.schemas.model_crud.activities import (
     EventRecordUpdate,
     MealDetailCreate,
     MenstrualCycleDetailCreate,
+    ReproductiveHealthDetailCreate,
     SleepInclude,
     WorkoutInclude,
 )
@@ -63,6 +64,7 @@ from app.schemas.responses.activity import (
     Meal,
     MenstrualCycleRecord,
     NutrientValue,
+    ReproductiveHealthRecord,
     SleepSession,
     SleepStagesSummary,
     SleepTotals,
@@ -82,23 +84,36 @@ from app.services.outgoing_webhooks import svix as svix_service
 from app.services.outgoing_webhooks.events import (
     on_meal_created,
     on_menstrual_cycle_created,
+    on_reproductive_health_created,
     on_sleep_created,
     on_sleep_updated,
     on_workout_created,
 )
 from app.services.priority_service import priority_service
-from app.services.scores.sleep_service import sleep_score_service
 from app.services.services import AppService
 from app.services.sleep_finality import final_record_ids
 from app.services.sleep_nap_marking import SleepBlock, flags_own_naps, nap_ids
 from app.services.sleep_reconciliation import merge_sleep_parts
 from app.utils.context import current_sync_payload
 from app.utils.conversion import as_dict_list, as_float, as_int, as_model, minutes_to_seconds
-from app.utils.dates import local_date, local_datetime
+from app.utils.dates import local_date
+from app.utils.exceptions import describe_integrity_error
 from app.utils.pagination import encode_cursor
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
+
+# Fork: the time index that covers reproductive health too stays until 3d9c51f0a7e2 drops it (RHISE-10888). It
+# refuses a second entry of one source and interval, which must not cost the import that carries it (RHISE-10895).
+_OLD_TIME_INDEX = "ix_event_record_source_time"
+
+# HealthKit's Date.distantFuture: the end an ongoing entry (pregnancy, contraceptive) is stored with
+_HEALTHKIT_NO_END = datetime(4001, 1, 1, tzinfo=timezone.utc)
+
+
+def _served_end(end: datetime) -> datetime | None:
+    """An entry's end as served: None while it is ongoing."""
+    return None if end >= _HEALTHKIT_NO_END else end
 
 
 @dataclass(frozen=True)
@@ -403,66 +418,6 @@ class EventRecordService(
         is_nap = survivor.id in naps or (keep_source_naps and bool(detail.is_nap))
         return detail.model_copy(update={"is_nap": is_nap})
 
-    def _recompute_sleep_scores(
-        self,
-        db_session: DbSession,
-        user_id: UUID,
-        sleep_dates: set[date],
-        *,
-        fallback_timezone: str | None,
-    ) -> None:
-        """Delete existing internal sleep scores for each date and recompute them immediately.
-
-        Accepts multiple dates so callers can cover both the old and new local
-        date when a session shifts across midnight.  The session data has already
-        been flushed, so sleep_score_service sees up-to-date rows within the
-        same transaction.
-
-        Scores per session rather than per date, matching fill_missing_sleep_scores.
-        The two writers have to agree: recorded_at is what the unique constraint keys
-        on, so a second convention here produces a duplicate score instead of
-        replacing the existing one.
-        """
-        if not settings.ow_scores_enabled:
-            return
-
-        # Widened by a day either side so a session whose local start lands on a target
-        # date is still inside the window whatever its zone offset.
-        window_start = datetime.combine(min(sleep_dates), time.min, tzinfo=timezone.utc) - timedelta(days=1)
-        window_end = datetime.combine(max(sleep_dates), time.min, tzinfo=timezone.utc) + timedelta(days=2)
-
-        scorable = [
-            (record, local_datetime(record.end_datetime, record.zone_offset, fallback_timezone))
-            for record, details in self.crud.get_sleep_records_with_details(
-                db_session, user_id, window_start, window_end
-            )
-            if details is not None and not details.is_nap and details.sleep_total_duration_minutes
-        ]
-
-        # A session running past midnight is scored on the day it ends, so clear the wake
-        # dates of the sessions the caller named as well as the start dates themselves.
-        stale_dates = sleep_dates | {
-            local_end.date()
-            for record, local_end in scorable
-            if local_date(record.start_datetime, record.zone_offset, fallback_timezone) in sleep_dates
-        }
-
-        # Rebuild every session scored on a cleared date, not just the caller's — an
-        # earlier session ending that morning is scored there too and would otherwise
-        # be deleted without being rewritten.
-        sessions = [
-            (record.id, record.data_source_id, local_end)
-            for record, local_end in scorable
-            if local_end.date() in stale_dates
-        ]
-
-        for d in stale_dates:
-            self.health_score_repo.delete_for_user_date(db_session, user_id, d, HealthScoreCategory.SLEEP)
-
-        creators = sleep_score_service.build_internal_sleep_scores(db_session, user_id, sessions)
-        if creators:
-            self.health_score_repo.bulk_create(db_session, creators)
-
     def remark_sleep_naps(
         self,
         db_session: DbSession,
@@ -476,7 +431,7 @@ class EventRecordService(
         """Mark again the naps of one source's sessions ending in ``[start_time, end_time)`` (RHISE-8844).
 
         For history written before the nap rule: every wake date in the window is marked as a write of that day
-        would mark it, and the days whose flags change are rescored. Without ``apply`` the marking is undone and
+        would mark it. Without ``apply`` the marking is undone and
         only the changes are returned. Holds the user's sleep writer lock until the caller ends the transaction;
         the caller commits or rolls back.
         """
@@ -510,20 +465,16 @@ class EventRecordService(
         if not apply:
             savepoint.rollback()
             return changes
-        if changes:
-            self._recompute_sleep_scores(
-                db_session, user_id, {change.wake_date for change in changes}, fallback_timezone=fallback_timezone
-            )
         savepoint.commit()
         return changes
 
     def mark_sleep_naps_after_write(self, db_session: DbSession, user_id: UUID, record: EventRecord) -> None:
-        """Mark the naps of a stored session's wake date and rescore it, then commit.
+        """Mark the naps of a stored session's wake date, then commit.
 
         For Sensor Bio, whose sleep is stored by ``create`` and ``create_detail`` rather than by
         ``create_or_merge_sleep`` (which marks naps inside its own write). The sleep is already committed: on a
-        database error only the marking and the rescore are undone, and the database session stays usable for
-        the caller's next write. The day is marked and rescored again by the next write of a session of that
+        database error only the marking is undone, and the database session stays usable for
+        the caller's next write. The day is marked again by the next write of a session of that
         source that ends on it.
         """
         record_id, data_source_id = record.id, record.data_source_id
@@ -540,7 +491,6 @@ class EventRecordService(
                     keep_source_naps=keep_source_naps,
                     fallback_timezone=fallback_timezone,
                 )
-                self._recompute_sleep_scores(db_session, user_id, {wake_date}, fallback_timezone=fallback_timezone)
         except SQLAlchemyError as e:
             logger.error(
                 "Nap marking failed after sleep write", exc_info=e, record_id=str(record_id), user_id=str(user_id)
@@ -548,7 +498,12 @@ class EventRecordService(
         db_session.commit()
 
     def claim_sleep_stored_without_id(self, db_session: DbSession, user_id: UUID, record: EventRecordCreate) -> None:
-        """Give the record's external_id to the overlapping night of its provider stored without one."""
+        """Give the record's external_id to the overlapping night of its provider stored without one.
+
+        Under the user's sleep lock, held until the caller ends the transaction: the night is locked for update,
+        and a rollup holding the sleep lock waits on it otherwise while this waits on the lock in the save.
+        """
+        self.lock_sleep_user(db_session, user_id)
         self.crud.claim_sleep_stored_without_id(db_session, user_id, record)
 
     def find_adjacent_sleep_record(
@@ -580,19 +535,61 @@ class EventRecordService(
         meals: list[tuple[EventRecordCreate, MealDetailCreate]],
     ) -> int:
         """Insert or refresh meals with their details; webhooks only for new ones. Returns the number inserted."""
-        stored = self.crud.bulk_upsert_meals(db_session, [record for record, _ in meals])
+        return self._upsert_by_external_id(db_session, meals, EventCategory.MEAL)
+
+    def upsert_reproductive_health(
+        self,
+        db_session: DbSession,
+        entries: list[tuple[EventRecordCreate, ReproductiveHealthDetailCreate]],
+    ) -> int:
+        """Insert or refresh reproductive health entries; webhooks only for new ones. Returns the number inserted.
+
+        Refreshed entries take the new details whole: Health Connect edits records in place.
+        """
+        try:
+            with db_session.begin_nested():
+                return self._upsert_by_external_id(db_session, entries, EventCategory.REPRODUCTIVE_HEALTH, replace=True)
+        except IntegrityError as exc:
+            if describe_integrity_error(exc)[1] != _OLD_TIME_INDEX:
+                raise
+        inserted = refused = 0
+        for entry in entries:
+            try:
+                with db_session.begin_nested():
+                    inserted += self._upsert_by_external_id(
+                        db_session, [entry], EventCategory.REPRODUCTIVE_HEALTH, replace=True
+                    )
+            except IntegrityError as exc:
+                if describe_integrity_error(exc)[1] != _OLD_TIME_INDEX:
+                    raise
+                refused += 1
+        logger.warning(
+            "Reproductive health entries refused by the old time index",
+            action="reproductive_health_refused",
+            refused=refused,
+        )
+        return inserted
+
+    def _upsert_by_external_id(
+        self,
+        db_session: DbSession,
+        entries: Sequence[tuple[EventRecordCreate, EventRecordDetailCreate]],
+        detail_type: DetailType,
+        replace: bool = False,
+    ) -> int:
+        stored = self.crud.bulk_upsert_by_external_id(db_session, [record for record, _ in entries])
         inserted: list[EventRecordDetailCreate] = []
         refreshed: list[EventRecordDetailCreate] = []
-        for record, detail in meals:
+        for record, detail in entries:
             if record.id not in stored:
                 continue
             record_id, is_inserted = stored[record.id]
             (inserted if is_inserted else refreshed).append(detail.model_copy(update={"record_id": record_id}))
 
         if inserted:
-            self.bulk_create_details(db_session, inserted, detail_type=EventCategory.MEAL)
+            self.bulk_create_details(db_session, inserted, detail_type=detail_type)
         if refreshed:
-            self.event_record_detail_repo.bulk_create(db_session, refreshed, detail_type=EventCategory.MEAL)
+            self.event_record_detail_repo.bulk_create(db_session, refreshed, detail_type=detail_type, replace=replace)
         return len(inserted)
 
     def lock_sleep_user(self, db_session: DbSession, user_id: UUID) -> None:
@@ -848,7 +845,6 @@ class EventRecordService(
                 keep_source_naps=own_nap_flag,
                 fallback_timezone=fallback_timezone,
             )
-            self._recompute_sleep_scores(db_session, user_id, dates, fallback_timezone=fallback_timezone)
             return survivor, "created", final_detail
 
         final_detail = final_detail.model_copy(update={"record_id": survivor.id})
@@ -907,7 +903,6 @@ class EventRecordService(
             keep_source_naps=own_nap_flag,
             fallback_timezone=fallback_timezone,
         )
-        self._recompute_sleep_scores(db_session, user_id, old_dates, fallback_timezone=fallback_timezone)
         if not duplicates and (start, end, zone_offset, final_detail) == stored:
             # A source with a nap flag of its own sends a nap the rule made as main sleep, and the rule has
             # made it a nap again: the session's values are stored as they were, so nothing is announced.
@@ -1047,6 +1042,22 @@ class EventRecordService(
                     macros=macros.model_dump() if macros else None,
                     water_ml=water_ml,
                     nutrients={code: value.model_dump() for code, value in _nutrient_values(detail.nutrients).items()},
+                    sync=sync,
+                )
+            case EventCategory.REPRODUCTIVE_HEALTH if isinstance(detail, ReproductiveHealthDetailCreate):
+                on_reproductive_health_created(
+                    record_id=record.id,
+                    user_id=data_source.user_id,
+                    provider=provider,
+                    device=device,
+                    entry_type=record.type,
+                    start_time=record.start_datetime.isoformat(),
+                    end_time=end.isoformat() if (end := _served_end(record.end_datetime)) else None,
+                    zone_offset=zone_offset,
+                    value=detail.value,
+                    cycle_start=detail.cycle_start,
+                    protection_used=detail.protection_used,
+                    cervical_mucus_sensation=detail.cervical_mucus_sensation,
                     sync=sync,
                 )
 
@@ -1222,39 +1233,7 @@ class EventRecordService(
         # Ensure total_count is always an int (not None)
         total_count = total_count if total_count is not None else 0
 
-        limit = params.limit or 20
-        has_more = len(records) > limit
-
-        # Check if this is backward pagination
-        is_backward = params.cursor and params.cursor.startswith("prev_")
-
-        # Trim to limit
-        if has_more:
-            records = records[-limit:] if is_backward else records[:limit]
-
-        # Generate cursors
-        next_cursor = None
-        previous_cursor = None
-
-        if records:
-            # Always generate next_cursor if has_more
-            if has_more:
-                last_record, _ = records[-1]
-                next_cursor = encode_cursor(last_record.start_datetime, last_record.id, "next")
-
-            # Generate previous_cursor only if:
-            # 1. We used a cursor to get here (not the first page)
-            # 2. There are more items before (for backward) OR we're doing forward navigation
-            if params.cursor:
-                # For backward navigation: only set previous_cursor if has_more
-                # For forward navigation: always set previous_cursor
-                if is_backward:
-                    if has_more:
-                        first_record, _ = records[0]
-                        previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
-                else:
-                    first_record, _ = records[0]
-                    previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
+        records, has_more, next_cursor, previous_cursor = self._page(records, params)
 
         statistics = self.crud.get_workout_statistics(db_session, [r.id for r, _ in records])
         computed_hr = self._resolve_avg_hr(db_session, [r for r, _ in records], statistics)
@@ -1376,39 +1355,7 @@ class EventRecordService(
         # Ensure total_count is always an int (not None)
         total_count = total_count if total_count is not None else 0
 
-        limit = params.limit or 20
-        has_more = len(records) > limit
-
-        # Check if this is backward pagination
-        is_backward = params.cursor and params.cursor.startswith("prev_")
-
-        # Trim to limit
-        if has_more:
-            records = records[-limit:] if is_backward else records[:limit]
-
-        # Generate cursors
-        next_cursor = None
-        previous_cursor = None
-
-        if records:
-            # Always generate next_cursor if has_more
-            if has_more:
-                last_record, _ = records[-1]
-                next_cursor = encode_cursor(last_record.start_datetime, last_record.id, "next")
-
-            # Generate previous_cursor only if:
-            # 1. We used a cursor to get here (not the first page)
-            # 2. There are more items before (for backward) OR we're doing forward navigation
-            if params.cursor:
-                # For backward navigation: only set previous_cursor if has_more
-                # For forward navigation: always set previous_cursor
-                if is_backward:
-                    if has_more:
-                        first_record, _ = records[0]
-                        previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
-                else:
-                    first_record, _ = records[0]
-                    previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
+        records, has_more, next_cursor, previous_cursor = self._page(records, params)
 
         final_ids = final_record_ids(db_session, user_id, records, datetime.now(timezone.utc))
         data = []
@@ -1456,19 +1403,14 @@ class EventRecordService(
             ),
         )
 
-    def get_menstrual_cycles(
-        self,
-        db_session: DbSession,
-        user_id: UUID,
-        params: EventRecordQueryParams,
-    ) -> PaginatedResponse[MenstrualCycleRecord]:
-        params.category = EventCategory.MENSTRUAL_CYCLE
-        # Cycles can end in the future (predicted end of cycle), so filtering by
-        # end_datetime would exclude current/upcoming cycles. Filter by start_datetime only.
-        params.end_datetime = None
-        records, total_count = self._get_records_with_filters(db_session, params, str(user_id))
-        total_count = total_count if total_count is not None else 0
+    @staticmethod
+    def _page(
+        records: list[tuple[EventRecord, DataSource]], params: EventRecordQueryParams
+    ) -> tuple[list[tuple[EventRecord, DataSource]], bool, str | None, str | None]:
+        """Trim the limit + 1 rows a listing fetched to one page and build its cursors.
 
+        Returns (page, has_more, next_cursor, previous_cursor).
+        """
         limit = params.limit or 20
         has_more = len(records) > limit
         is_backward = params.cursor and params.cursor.startswith("prev_")
@@ -1483,6 +1425,8 @@ class EventRecordService(
             if has_more:
                 last_record, _ = records[-1]
                 next_cursor = encode_cursor(last_record.start_datetime, last_record.id, "next")
+            # A previous page exists when we got here through a cursor: always going forward,
+            # going backward only while there are more rows before this page.
             if params.cursor:
                 if is_backward:
                     if has_more:
@@ -1491,6 +1435,23 @@ class EventRecordService(
                 else:
                     first_record, _ = records[0]
                     previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
+
+        return records, has_more, next_cursor, previous_cursor
+
+    def get_menstrual_cycles(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        params: EventRecordQueryParams,
+    ) -> PaginatedResponse[MenstrualCycleRecord]:
+        params.category = EventCategory.MENSTRUAL_CYCLE
+        # Cycles can end in the future (predicted end of cycle), so filtering by
+        # end_datetime would exclude current/upcoming cycles. Filter by start_datetime only.
+        params.end_datetime = None
+        records, total_count = self._get_records_with_filters(db_session, params, str(user_id))
+        total_count = total_count if total_count is not None else 0
+
+        records, has_more, next_cursor, previous_cursor = self._page(records, params)
 
         data = []
         for record, data_source in records:
@@ -1544,28 +1505,7 @@ class EventRecordService(
         params.category = EventCategory.MEAL
         records, total_count = self._get_records_with_filters(db_session, params, str(user_id))
 
-        limit = params.limit or 20
-        has_more = len(records) > limit
-        is_backward = params.cursor and params.cursor.startswith("prev_")
-
-        if has_more:
-            records = records[-limit:] if is_backward else records[:limit]
-
-        next_cursor = None
-        previous_cursor = None
-
-        if records:
-            if has_more:
-                last_record, _ = records[-1]
-                next_cursor = encode_cursor(last_record.start_datetime, last_record.id, "next")
-            if params.cursor:
-                if is_backward:
-                    if has_more:
-                        first_record, _ = records[0]
-                        previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
-                else:
-                    first_record, _ = records[0]
-                    previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
+        records, has_more, next_cursor, previous_cursor = self._page(records, params)
 
         data = []
         for record, data_source in records:
@@ -1605,6 +1545,51 @@ class EventRecordService(
             ),
         )
 
+    def get_reproductive_health(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        params: EventRecordQueryParams,
+    ) -> PaginatedResponse[ReproductiveHealthRecord]:
+        params.category = EventCategory.REPRODUCTIVE_HEALTH
+        # A period, pregnancy or contraceptive spans days or months: return it to every range it touches.
+        params.overlapping = True
+        records, total_count = self._get_records_with_filters(db_session, params, str(user_id))
+        records, has_more, next_cursor, previous_cursor = self._page(records, params)
+
+        data = []
+        for record, data_source in records:
+            details: ReproductiveHealthDetails | None = record.reproductive_health_detail
+            data.append(
+                ReproductiveHealthRecord(
+                    id=record.id,
+                    type=ReproductiveHealthType(record.type),
+                    start_time=record.start_datetime,
+                    end_time=_served_end(record.end_datetime),
+                    zone_offset=record.zone_offset,
+                    source=self._map_source(data_source),
+                    value=details.value if details else None,
+                    cycle_start=details.cycle_start if details else None,
+                    protection_used=details.protection_used if details else None,
+                    cervical_mucus_sensation=details.cervical_mucus_sensation if details else None,
+                )
+            )
+
+        return PaginatedResponse(
+            data=data,
+            pagination=Pagination(
+                has_more=has_more,
+                next_cursor=next_cursor,
+                previous_cursor=previous_cursor,
+                total_count=total_count,
+            ),
+            metadata=TimeseriesMetadata(
+                sample_count=len(data),
+                start_time=params.start_datetime,
+                end_time=params.end_datetime,
+            ),
+        )
+
     def delete_event_record(
         self,
         db_session: DbSession,
@@ -1624,7 +1609,7 @@ class EventRecordService(
         data_source = self.data_source_repo.get(db_session, record.data_source_id)
         if not data_source or data_source.user_id != user_id:
             return False
-        # Read before the delete: the day is rescored, and without the night a nap of that day may be its main sleep
+        # Read before the delete: the day is marked again, and without the night a nap of that day may be its main sleep
         fallback_timezone = stored_timezone(db_session, user_id)
         source_id = record.data_source_id
         wake_date = local_date(record.end_datetime, record.zone_offset, fallback_timezone)
@@ -1632,14 +1617,12 @@ class EventRecordService(
         data_type_coverage_repository.refresh_events(
             db_session, [(data_source.user_id, data_source.provider, record.category)]
         )
-        if category == EventCategory.SLEEP:
-            if not flags_own_naps(data_source.provider):
-                # Its nap flags are all the rule's (sleep_nap_marking): the day is marked again both ways. A source
-                # with a flag of its own keeps its flags as they are, as upstream does.
-                self._mark_naps(
-                    db_session, source_id, {wake_date}, keep_source_naps=False, fallback_timezone=fallback_timezone
-                )
-            self._recompute_sleep_scores(db_session, user_id, {wake_date}, fallback_timezone=fallback_timezone)
+        if category == EventCategory.SLEEP and not flags_own_naps(data_source.provider):
+            # Its nap flags are all the rule's (sleep_nap_marking): the day is marked again both ways. A source
+            # with a flag of its own keeps its flags as they are, as upstream does.
+            self._mark_naps(
+                db_session, source_id, {wake_date}, keep_source_naps=False, fallback_timezone=fallback_timezone
+            )
         db_session.commit()
         return True
 

@@ -15,17 +15,16 @@ import threading
 import time
 
 from app.config import settings
-from app.constants.webhooks.events import SERIES_TYPE_TO_GROUP_EVENT
-from app.schemas.webhooks.event_types import WebhookEventType
+from app.constants.webhooks.events import PRODUCT_TIMESERIES_EVENT_TYPES, SERIES_TYPE_TO_GROUP_EVENT
 from app.services.outgoing_webhooks import svix as svix_service
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
 
-# body_composition.created is rare and consumed as a product event, so it is never gated.
-GATED_TIMESERIES_EVENT_TYPES: frozenset[str] = frozenset(
-    str(event_type) for event_type in SERIES_TYPE_TO_GROUP_EVENT.values()
-) - {WebhookEventType.BODY_COMPOSITION_CREATED.value}
+# Product timeseries events (body_composition.created) are rare and acted on, so they are never gated.
+GATED_TIMESERIES_EVENT_TYPES: frozenset[str] = (
+    frozenset(str(event_type) for event_type in SERIES_TYPE_TO_GROUP_EVENT.values()) - PRODUCT_TIMESERIES_EVENT_TYPES
+)
 
 
 class _SubscriptionCache:

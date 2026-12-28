@@ -21,10 +21,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.models import DataSource, HealthScore, SeriesSample, SeriesTypeDefinition
-from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, get_series_type_id
+from app.models import DataSource, HealthScore
+from app.schemas.enums import HealthScoreCategory, ProviderName
 from tests.factories import (
-    DataPointSeriesFactory,
     DataSourceFactory,
     EventRecordFactory,
     HealthScoreFactory,
@@ -48,72 +47,61 @@ def script() -> ModuleType:
     return module
 
 
-def _daily_point(source: DataSource, metric: SeriesTypeDefinition | None, recorded_at: datetime) -> SeriesSample:
-    assert metric is not None
+def _strain(source: DataSource, recorded_at: datetime, **components: int) -> HealthScore:
     return cast(
-        SeriesSample,
-        DataPointSeriesFactory(data_source=source, series_type=metric, recorded_at=recorded_at, is_daily_total=True),
+        HealthScore,
+        HealthScoreFactory(
+            data_source=source,
+            provider=source.provider,
+            category=HealthScoreCategory.STRAIN,
+            recorded_at=recorded_at,
+            components=components,
+        ),
     )
 
 
-def test_rekey_moves_only_uncontested_whoop_cycle_values(db: Session, script: ModuleType) -> None:
-    user = UserFactory()
+def _whoop_with_a_nap_then_a_night(user: object, start: datetime) -> DataSource:
+    """An early nap would anchor the cycle on its own day. The next full sleep is exactly 30h after ``start``,
+    which puts the midpoint on the next day."""
     whoop = cast(DataSource, DataSourceFactory(provider=ProviderName.WHOOP, user=user))
-    apple = cast(DataSource, DataSourceFactory(provider=ProviderName.APPLE, user=user))
-    steps = db.get(SeriesTypeDefinition, get_series_type_id(SeriesType.steps))
-    energy = db.get(SeriesTypeDefinition, get_series_type_id(SeriesType.active_energy))
-    start = datetime(2026, 1, 2, 10, 30, tzinfo=UTC)
-    target = datetime(2026, 1, 3, tzinfo=UTC)
-
-    # An early nap would anchor the cycle on Jan 2. The next full sleep is
-    # exactly 30h later, which puts the midpoint on Jan 3 instead of Jan 2.
     for hours, is_nap in ((2, True), (30, False)):
         event = EventRecordFactory(
             category="sleep", type="sleep", data_source=whoop, start_datetime=start + timedelta(hours=hours)
         )
         SleepDetailsFactory(event_record=event, is_nap=is_nap)
+    return whoop
 
-    winner = _daily_point(whoop, steps, start)
+
+def test_rekey_moves_only_uncontested_whoop_cycle_values(db: Session, script: ModuleType) -> None:
+    start = datetime(2026, 1, 2, 10, 30, tzinfo=UTC)
+    target = datetime(2026, 1, 3, tzinfo=UTC)
+    user = UserFactory()
+    whoop = _whoop_with_a_nap_then_a_night(user, start)
+    contested = _whoop_with_a_nap_then_a_night(UserFactory(), start)
+    apple = cast(DataSource, DataSourceFactory(provider=ProviderName.APPLE, user=user))
+
+    winner = _strain(whoop, start)
     # Without a later onset, both evening starts map to the next day under
     # the 24h fallback. The later start overlaps more of that target day.
-    earlier = _daily_point(whoop, steps, start + timedelta(days=2, hours=10))
-    later = _daily_point(whoop, steps, earlier.recorded_at + timedelta(hours=1))
-    conflict = _daily_point(whoop, energy, start)
-    occupied = cast(
-        SeriesSample,
-        DataPointSeriesFactory(data_source=whoop, series_type=energy, recorded_at=target, is_daily_total=False),
-    )
-    unrelated = _daily_point(apple, steps, start)
-    strain = HealthScoreFactory(
-        data_source=whoop,
-        provider=ProviderName.WHOOP,
-        category=HealthScoreCategory.STRAIN,
-        recorded_at=start,
-        components={},
-    )
-    workout_strain = HealthScoreFactory(
-        data_source=whoop,
-        provider=ProviderName.WHOOP,
-        category=HealthScoreCategory.STRAIN,
-        recorded_at=start + timedelta(hours=1),
-        components={"percent_recorded": 95},
-    )
-    expected_series = {row.id: row.recorded_at for row in (winner, earlier, later, conflict, occupied, unrelated)}
-    expected_scores = {strain.id: start, workout_strain.id: workout_strain.recorded_at}
+    earlier = _strain(whoop, start + timedelta(days=2, hours=10))
+    later = _strain(whoop, earlier.recorded_at + timedelta(hours=1))
+    workout_strain = _strain(whoop, start + timedelta(hours=1), percent_recorded=95)
+    conflict = _strain(contested, start)
+    occupied = _strain(contested, target)
+    unrelated = _strain(apple, start)
+    rows = (winner, earlier, later, workout_strain, conflict, occupied, unrelated)
+    expected = {row.id: row.recorded_at for row in rows}
 
-    def timestamps(model: type[SeriesSample] | type[HealthScore]) -> dict[UUID, datetime]:
-        return dict(db.execute(select(model.id, model.recorded_at)).tuples().all())
+    def timestamps() -> dict[UUID, datetime]:
+        return dict(db.execute(select(HealthScore.id, HealthScore.recorded_at)).tuples().all())
 
     assert script.rekey_whoop_cycle_days(db, dry_run=True) == 0
-    assert timestamps(SeriesSample) == expected_series
-    assert timestamps(HealthScore) == expected_scores
+    assert timestamps() == expected
 
-    assert script.rekey_whoop_cycle_days(db, dry_run=False) == 3
-    expected_series[winner.id] = target
-    expected_series[later.id] = target + timedelta(days=2)
-    expected_scores[strain.id] = target
-    assert timestamps(SeriesSample) == expected_series
-    assert timestamps(HealthScore) == expected_scores
+    assert script.rekey_whoop_cycle_days(db, dry_run=False) == 2
+    expected[winner.id] = target
+    expected[later.id] = target + timedelta(days=2)
+    assert timestamps() == expected
     assert script.rekey_whoop_cycle_days(db, dry_run=False) == 0
 
 
@@ -166,12 +154,12 @@ def _events(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
     return [json.loads(line) for line in captured.out.splitlines()]
 
 
-def test_timeout_in_second_table_rolls_back_and_a_later_attempt_can_commit(
+def test_timeout_in_the_update_rolls_back_and_a_later_attempt_can_commit(
     script: ModuleType, capsys: pytest.CaptureFixture[str]
 ) -> None:
     failure = _timeout()
-    failed = _session(_count(1), SimpleNamespace(rowcount=1), failure)
-    retried = _session(_count(1), SimpleNamespace(rowcount=1), _count(1), SimpleNamespace(rowcount=1))
+    failed = _session(_count(1), failure)
+    retried = _session(_count(1), SimpleNamespace(rowcount=1))
     script.SessionLocal.side_effect = [failed, retried]
 
     with pytest.raises(OperationalError) as caught:
@@ -182,7 +170,6 @@ def test_timeout_in_second_table_rolls_back_and_a_later_attempt_can_commit(
     failed.commit.assert_not_called()
     failed.__exit__.assert_called_once()
     assert "UPDATE health_score" in str(failed.execute.call_args_list[1].args[0])
-    assert "FROM series_sample" in str(failed.execute.call_args_list[2].args[0])
     assert all(event.get("outcome") != "committed" for event in _events(capsys))
 
     script.main(dry_run=False)
@@ -291,7 +278,7 @@ def test_cli_output_failure_returns_nonzero_without_exposing_original_exception(
 def test_committed_outcome_is_emitted_after_commit_and_contested_rows_stay_visible(
     script: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    db = _session(_count(2, 1), SimpleNamespace(rowcount=1), _count(0))
+    db = _session(_count(2, 1), SimpleNamespace(rowcount=1))
     script.SessionLocal.return_value = db
     order = []
     db.commit.side_effect = lambda: order.append("commit")
@@ -318,9 +305,9 @@ def test_committed_outcome_is_emitted_after_commit_and_contested_rows_stay_visib
 @pytest.mark.parametrize(
     ("dry_run", "results", "outcome"),
     [
-        (True, [_count(2, 1), _count(1)], "dry_run"),
-        (False, [_count(0), _count(0)], "no_rows_moved"),
-        (False, [_count(2, 2), SimpleNamespace(rowcount=0), _count(0)], "no_rows_moved"),
+        (True, [_count(2, 1)], "dry_run"),
+        (False, [_count(0)], "no_rows_moved"),
+        (False, [_count(2, 2), SimpleNamespace(rowcount=0)], "no_rows_moved"),
     ],
 )
 def test_noncommitting_outcomes_do_not_claim_migration_completion(
@@ -340,13 +327,13 @@ def test_noncommitting_outcomes_do_not_claim_migration_completion(
     assert events[-1]["outcome"] == outcome
     assert events[-1]["rows_moved"] == 0
     if dry_run:
-        assert db.execute.call_count == 2
+        assert db.execute.call_count == 1
 
 
 def test_commit_failure_is_rolled_back_without_a_success_outcome(
     script: ModuleType, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    db = _session(_count(1), SimpleNamespace(rowcount=1), _count(0))
+    db = _session(_count(1), SimpleNamespace(rowcount=1))
     db.commit.side_effect = _timeout()
     script.SessionLocal.return_value = db
 
@@ -361,9 +348,9 @@ def test_commit_failure_is_rolled_back_without_a_success_outcome(
 def test_programmatic_rekey_leaves_transaction_ownership_with_its_caller(
     script: ModuleType, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    db = _session(_count(1), SimpleNamespace(rowcount=1), _count(1), SimpleNamespace(rowcount=1))
+    db = _session(_count(1), SimpleNamespace(rowcount=1))
 
-    assert script.rekey_whoop_cycle_days(db, dry_run=False) == 2
+    assert script.rekey_whoop_cycle_days(db, dry_run=False) == 1
 
     db.commit.assert_not_called()
     db.rollback.assert_not_called()

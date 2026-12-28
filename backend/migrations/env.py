@@ -59,6 +59,8 @@ def run_migrations_online() -> None:
             connection=connection,
             target_metadata=target_metadata,
             include_name=is_core_object,
+            # A migration's locks end with it, not with the last migration of the release
+            transaction_per_migration=True,
         )
 
         with context.begin_transaction():
