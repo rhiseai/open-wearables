@@ -9,7 +9,7 @@ uv run python scripts/init/create_svix_db.py
 
 # Init database
 echo 'Applying migrations...'
-uv run alembic upgrade head
+uv run python scripts/init/migrate.py
 
 # TODO: Remove this after ~2026-11-01 once all deployments have migrated.
 # Splits the legacy 'google' provider into 'health_connect' (SDK) and 'google_health'

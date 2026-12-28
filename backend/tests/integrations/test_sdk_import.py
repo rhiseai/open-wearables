@@ -15,6 +15,7 @@ import pytest
 import redis
 from celery import Celery
 from pytest_mock import MockerFixture
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.constants.celery_tasks import CeleryTask
@@ -2246,6 +2247,33 @@ class TestSDKImportReproductiveHealth:
         }
         flow = next(detail for record, detail in self._entries(db, user.id) if record.external_id == "flow-1")
         assert flow.cycle_start is True
+
+    def test_an_entry_the_old_time_index_refuses_does_not_fail_the_import(
+        self, db: Session, import_service: ImportService
+    ) -> None:
+        """Between the two releases the old index still covers these entries (RHISE-10895)."""
+        db.execute(text("DROP INDEX ix_event_record_source_time"))
+        db.execute(
+            text(
+                "CREATE UNIQUE INDEX ix_event_record_source_time ON event_record"
+                " (data_source_id, start_datetime, end_datetime) WHERE category <> 'meal'"
+            )
+        )
+        user = UserFactory()
+        payload = self._payload(
+            "apple",
+            [
+                self._record("flow-1", "HKCategoryTypeIdentifierMenstrualFlow", 3),
+                self._record("mucus-1", "HKCategoryTypeIdentifierCervicalMucusQuality", 5),
+            ],
+        )
+
+        result = import_service.load_data(db, payload, str(user.id))
+
+        assert result["reproductive_health_saved"] == 1
+        assert [record.external_id for record, _ in self._entries(db, user.id)] == ["flow-1"]
+        # Both are samples as well, and those are all kept.
+        assert result["types"] == ["cervical_mucus_quality", "menstrual_flow"]
 
     def test_a_resync_updates_entries_in_place(self, db: Session, import_service: ImportService) -> None:
         user = UserFactory()
