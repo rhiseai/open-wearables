@@ -12,6 +12,7 @@ Responsibilities:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -62,6 +63,14 @@ _USER_CHANNEL_PREFIX = "user."
 # Svix caps message list pages at 250 items.
 _MESSAGE_LIST_PAGE_SIZE = 250
 _PAYLOAD_DELETE_BATCH_SIZE = 100
+
+# Svix keeps a payload for at most 90 days.
+_MAX_PAYLOAD_RETENTION_DAYS = 90
+# Svix has no index on channels: a channel listing reads every message of the
+# application in its time range, so one request per day keeps each one short.
+_MESSAGE_LIST_WINDOW = timedelta(days=1)
+# Neighbouring windows overlap, so a message on a boundary is never missed.
+_MESSAGE_LIST_WINDOW_OVERLAP = timedelta(minutes=1)
 
 
 def _walk_pages(fetch_page: Callable[[str | None], Any], listing: str) -> Iterator[Any]:
@@ -420,6 +429,35 @@ def list_messages(
     return _client.message.list(app_id, options or MessageListOptions())
 
 
+def _list_channel_message_ids(client: Svix, app_id: str, channel: str) -> list[str]:
+    """IDs of the channel's messages that can still hold a payload, newest day first."""
+    now = datetime.now(timezone.utc)
+    oldest = now - timedelta(days=_MAX_PAYLOAD_RETENTION_DAYS)
+    # A dict keeps the order and drops the messages two overlapping windows both return.
+    msg_ids: dict[str, None] = {}
+    # The newest window has no upper bound, so clock skew with Svix hides nothing.
+    before: datetime | None = None
+    end = now
+    while end > oldest:
+        start = end - _MESSAGE_LIST_WINDOW
+
+        def fetch_page(
+            iterator: str | None,
+            after: datetime = start - _MESSAGE_LIST_WINDOW_OVERLAP,
+            before: datetime | None = before,
+        ) -> ListResponseMessageOut:
+            return client.message.list(
+                app_id,
+                MessageListOptions(
+                    limit=_MESSAGE_LIST_PAGE_SIZE, iterator=iterator, channel=channel, after=after, before=before
+                ),
+            )
+
+        msg_ids.update((msg.id, None) for msg in _walk_pages(fetch_page, f"messages of app {app_id}"))
+        before = end = start
+    return list(msg_ids)
+
+
 def delete_user_message_payloads(app_id: str, user_id: UUID) -> int:
     """Delete the payloads of every message sent on a user's channel in one application.
 
@@ -436,18 +474,7 @@ def delete_user_message_payloads(app_id: str, user_id: UUID) -> int:
     if not is_enabled():
         return 0
     assert _client is not None
-    channel = f"{_USER_CHANNEL_PREFIX}{user_id}"
-
-    client = _client
-    msg_ids = [
-        msg.id
-        for msg in _walk_pages(
-            lambda iterator: client.message.list(
-                app_id, MessageListOptions(limit=_MESSAGE_LIST_PAGE_SIZE, iterator=iterator, channel=channel)
-            ),
-            f"messages of app {app_id}",
-        )
-    ]
+    msg_ids = _list_channel_message_ids(_client, app_id, f"{_USER_CHANNEL_PREFIX}{user_id}")
 
     deleted = 0
     for start in range(0, len(msg_ids), _PAYLOAD_DELETE_BATCH_SIZE):
