@@ -1,32 +1,39 @@
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
 from app.integrations.celery.tasks import rewrite_series_short_ids_task as rewrite_task
 from app.repositories.data_migration_repository import DataMigrationRepository
 from tests.utils.migrations import load_migration
 
-migration = load_migration("2026_12_21_1200-0b1e044e76aa_short_ids.py")
 fill_migration = load_migration("2026_12_23_1200-bc7919069555_series_sample_fill_short_ids.py")
+STEPS = (
+    load_migration("2026_12_21_1000-c4a1f7d20e58_series_sample_short_id_columns.py"),
+    load_migration("2026_12_21_1100-d5b2e8f31a69_user_short_ids.py"),
+    load_migration("2026_12_21_1200-0b1e044e76aa_short_ids.py"),
+    fill_migration,
+)
 
 Step = Callable[[Callable[[], None]], None]
 _START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def downgrade() -> None:
-    fill_migration.downgrade()
-    migration.downgrade()
+    for migration in reversed(STEPS):
+        migration.downgrade()
 
 
 def upgrade() -> None:
-    migration.upgrade()
-    fill_migration.upgrade()
+    for migration in STEPS:
+        migration.upgrade()
 
 
 @pytest.fixture
@@ -105,6 +112,26 @@ class TestShortIdsMigration:
     @pytest.mark.parametrize(("n", "expected"), [(0, 0), (32767, 32767), (32768, -1), (32769, -2), (65535, -32768)])
     def test_the_nth_short_id_continues_below_zero_past_the_maximum(self, db: Session, n: int, expected: int) -> None:
         assert db.execute(text("SELECT nth_short_id(:n, 32767)"), {"n": n}).scalar_one() == expected
+
+
+_CHANGED_TABLE = re.compile(r'(?:ALTER TABLE|CREATE TRIGGER .*? ON|LOCK TABLE) "?(\w+)', re.DOTALL)
+
+
+class TestLocks:
+    def test_a_step_changes_one_of_the_tables_an_import_writes(self, db: Session, run: Step) -> None:
+        """An import locks these tables in any order, so a migration that locks two of them deadlocks with it."""
+        run(downgrade)
+        changed: list[set[str]] = []
+
+        def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+            changed[-1].update(_CHANGED_TABLE.findall(statement))
+
+        event.listen(db.connection(), "before_cursor_execute", record)
+        for migration in STEPS:
+            changed.append(set())
+            run(migration.upgrade)
+
+        assert changed == [{"series_sample"}, {"instance_settings", "user"}, {"data_source"}, {"series_sample"}]
 
 
 def rewrite_recorded(db: Session) -> None:
