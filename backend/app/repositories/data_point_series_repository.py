@@ -6,7 +6,8 @@ from typing import cast as typing_cast
 from uuid import UUID
 
 from psycopg import Connection as PGConnection
-from psycopg.errors import UniqueViolation
+from psycopg import Cursor
+from psycopg.errors import DeadlockDetected, UniqueViolation
 from sqlalchemy import (
     Column,
     ColumnElement,
@@ -106,6 +107,8 @@ from app.utils.structured_logging import get_logger
 logger = get_logger(__name__)
 
 DailyMergedSampleSums = dict[tuple[date, ProviderName, SeriesType], float]
+
+_MERGE_ATTEMPTS = 4
 
 
 class TypeCounts(NamedTuple):
@@ -756,8 +759,7 @@ class DataPointSeriesRepository(
                     for row in rows[start : start + self._MERGE_CHUNK_ROWS]:
                         copy.write_row(row)
 
-                cursor.execute(
-                    f"""
+                merge: LiteralString = f"""
                         WITH merged AS (
                             INSERT INTO series_sample (
                                 {self._COPY_COLUMNS_SQL}, user_short_id, source_short_id, type_short_id
@@ -786,7 +788,7 @@ class DataPointSeriesRepository(
                         FROM merged
                         GROUP BY series_type_definition_id
                     """
-                )
+                self._merge_staged(raw_conn, cursor, merge)
                 for type_id, chunk_inserted in cursor.fetchall():
                     inserted_by_type_id[type_id] = inserted_by_type_id.get(type_id, 0) + chunk_inserted
 
@@ -807,6 +809,19 @@ class DataPointSeriesRepository(
 
         inserted = sum(inserted_by_type_id.values())
         return WriteCounts(inserted, len(rows) - inserted, by_type)
+
+    @staticmethod
+    def _merge_staged(connection: PGConnection, cursor: Cursor, merge: LiteralString) -> None:
+        """ON CONFLICT settles a sample written by two transactions at once on one unique index only. While the table
+        has two, the other one fails the later writer; tried again, it finds the committed row and updates it."""
+        for attempt in range(1, _MERGE_ATTEMPTS + 1):
+            try:
+                with connection.transaction():
+                    cursor.execute(merge)
+                return
+            except (UniqueViolation, DeadlockDetected):
+                if attempt == _MERGE_ATTEMPTS:
+                    raise
 
     def try_commit(self, db_session: DbSession, creation: SeriesSample) -> SeriesSample:
         try:
