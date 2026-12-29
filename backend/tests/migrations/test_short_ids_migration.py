@@ -1,11 +1,13 @@
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
 from app.integrations.celery.tasks import rewrite_series_short_ids_task as rewrite_task
@@ -30,7 +32,10 @@ def upgrade() -> None:
 
 
 @pytest.fixture
-def run(db: Session) -> Step:
+def run(db: Session, monkeypatch: pytest.MonkeyPatch) -> Step:
+    # A test runs in one transaction that is rolled back, so the steps are not committed here
+    monkeypatch.setattr(migration, "_commit_step", lambda: None)
+
     def _run(step: Callable[[], None]) -> None:
         with Operations.context(MigrationContext.configure(connection=db.connection())):
             step()
@@ -105,6 +110,44 @@ class TestShortIdsMigration:
     @pytest.mark.parametrize(("n", "expected"), [(0, 0), (32767, 32767), (32768, -1), (32769, -2), (65535, -32768)])
     def test_the_nth_short_id_continues_below_zero_past_the_maximum(self, db: Session, n: int, expected: int) -> None:
         assert db.execute(text("SELECT nth_short_id(:n, 32767)"), {"n": n}).scalar_one() == expected
+
+
+_CHANGED_TABLE = re.compile(r'(?:ALTER TABLE|CREATE TRIGGER .*? ON|LOCK TABLE) "?(\w+)', re.DOTALL)
+
+
+class TestSteps:
+    def test_each_step_changes_one_of_the_tables_an_import_writes(
+        self, db: Session, run: Step, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An import locks these tables in any order, so a step that locks two of them deadlocks with it."""
+        run(downgrade)
+        changed: list[set[str]] = [set()]
+        monkeypatch.setattr(migration, "_commit_step", lambda: changed.append(set()))
+
+        def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+            changed[-1].update(_CHANGED_TABLE.findall(statement))
+
+        event.listen(db.connection(), "before_cursor_execute", record)
+        run(migration.upgrade)
+
+        assert changed == [{"instance_settings", "user"}, {"data_source"}, {"series_sample"}]
+        run(fill_migration.upgrade)
+
+    def test_an_upgrade_that_failed_after_a_committed_step_runs_again(self, db: Session, run: Step) -> None:
+        run(downgrade)
+        user_id = old_user(db, 1)
+        source_id = old_source(db, user_id, 2)
+        run(migration._number_users)
+        run(migration._number_data_sources)
+        later = old_user(db, 0)
+
+        run(upgrade)
+
+        users = db.execute(text('SELECT short_id FROM "user" ORDER BY short_id')).scalars().all()
+        assert users == list(range(len(users)))
+        assert short_id(db, "user", later) < short_id(db, "user", user_id)
+        assert short_id(db, "data_source", source_id) == 0
+        assert short_id(db, "data_source", old_source(db, user_id, 3)) == 1
 
 
 def rewrite_recorded(db: Session) -> None:

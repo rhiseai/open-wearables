@@ -510,9 +510,10 @@ class BaseOAuthTemplate(ABC):
             previous_provider_user_id = existing_connection.provider_user_id
             if provider_user_id and previous_provider_user_id and provider_user_id != previous_provider_user_id:
                 # A different provider account: its data belongs to another person and would
-                # merge with this account's overlapping sleep, so drop it before the backfill.
+                # merge with this account's overlapping sleep, so drop it before the backfill. The new tokens
+                # commit it below: a sign-in that is not saved keeps the old data.
                 deleted = DataSourceRepository().delete_user_provider_data(
-                    db, user_id, ProviderName(self.provider_name)
+                    db, user_id, ProviderName(self.provider_name), commit=False
                 )
                 logger.warning(
                     "Provider account switched, previous account data deleted",

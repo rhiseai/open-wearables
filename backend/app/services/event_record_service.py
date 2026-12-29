@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import event as sa_event
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Query, Session, SessionTransaction
 
 from app.database import DbSession
@@ -97,10 +97,15 @@ from app.services.sleep_reconciliation import merge_sleep_parts
 from app.utils.context import current_sync_payload
 from app.utils.conversion import as_dict_list, as_float, as_int, as_model, minutes_to_seconds
 from app.utils.dates import local_date
+from app.utils.exceptions import describe_integrity_error
 from app.utils.pagination import encode_cursor
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
+
+# Fork: the time index that covers reproductive health too stays until 3d9c51f0a7e2 drops it (RHISE-10888). It
+# refuses a second entry of one source and interval, which must not cost the import that carries it (RHISE-10895).
+_OLD_TIME_INDEX = "ix_event_record_source_time"
 
 # HealthKit's Date.distantFuture: the end an ongoing entry (pregnancy, contraceptive) is stored with
 _HEALTHKIT_NO_END = datetime(4001, 1, 1, tzinfo=timezone.utc)
@@ -541,7 +546,29 @@ class EventRecordService(
 
         Refreshed entries take the new details whole: Health Connect edits records in place.
         """
-        return self._upsert_by_external_id(db_session, entries, EventCategory.REPRODUCTIVE_HEALTH, replace=True)
+        try:
+            with db_session.begin_nested():
+                return self._upsert_by_external_id(db_session, entries, EventCategory.REPRODUCTIVE_HEALTH, replace=True)
+        except IntegrityError as exc:
+            if describe_integrity_error(exc)[1] != _OLD_TIME_INDEX:
+                raise
+        inserted = refused = 0
+        for entry in entries:
+            try:
+                with db_session.begin_nested():
+                    inserted += self._upsert_by_external_id(
+                        db_session, [entry], EventCategory.REPRODUCTIVE_HEALTH, replace=True
+                    )
+            except IntegrityError as exc:
+                if describe_integrity_error(exc)[1] != _OLD_TIME_INDEX:
+                    raise
+                refused += 1
+        logger.warning(
+            "Reproductive health entries refused by the old time index",
+            action="reproductive_health_refused",
+            refused=refused,
+        )
+        return inserted
 
     def _upsert_by_external_id(
         self,
