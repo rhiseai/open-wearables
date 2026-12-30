@@ -33,6 +33,7 @@ from tests.factories import (
     roll_up_everything,
 )
 from tests.utils import api_key_headers
+from tests.utils.series_table import source_ids
 
 # 01:30 on 27 December in Dubai (UTC+4), still the 26th in UTC.
 DUBAI_NIGHT = datetime(2025, 12, 26, 21, 30, tzinfo=timezone.utc)
@@ -114,7 +115,7 @@ class TestDirtyDays:
 
     def test_the_rollup_of_the_queued_days_writes_only_the_day_with_samples(self, db: Session) -> None:
         days = self._write(db, None)
-        source_id = db.query(SeriesSample).one().data_source_id
+        (source_id,) = source_ids(db)
 
         SeriesRollupRepository().roll_up(db, source_id, days)
 

@@ -22,6 +22,7 @@ from app.integrations.celery.tasks import process_sdk_upload_task
 from app.main import api
 from app.models import ApiKey, DataSource, ProviderPriority, SeriesSample, User
 from app.repositories.data_point_series_repository import DataPointSeriesRepository, WriteCounts
+from app.repositories.series_key import SeriesKey
 from app.schemas.enums import ProviderName
 from app.services.api_key_service import api_key_service
 from app.services.providers.oura.data_247 import Oura247Data
@@ -164,7 +165,7 @@ async def test_healthz_serves_while_api_auth_waits_during_wearable_imports(
         with session_factory() as db:
             counts = db.execute(
                 select(DataSource.provider, func.count(SeriesSample.recorded_at))
-                .join(SeriesSample, SeriesSample.data_source_id == DataSource.id)
+                .join(SeriesSample, SeriesKey.SHORT.of_source())
                 .where(DataSource.user_id == user_id, SeriesSample.recorded_at >= start)
                 .group_by(DataSource.provider)
             ).all()

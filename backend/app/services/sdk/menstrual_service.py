@@ -23,6 +23,7 @@ from app.constants.series_types.sdk.category_types import (
 from app.constants.series_types.sdk.metric_types import SDKMetricType
 from app.database import DbSession
 from app.models import DataSource, EventRecord, SeriesSample
+from app.repositories.series_key import series_key
 from app.schemas.enums import EventCategory, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import EventRecordCreate, MenstrualCycleDetailCreate
 from app.schemas.providers.mobile_sdk import SyncRequest as SDKSyncRequest
@@ -232,12 +233,13 @@ def _load_flow_days(
     start_dt = datetime(window_start.year, window_start.month, window_start.day, tzinfo=timezone.utc)
     end_dt = datetime(window_end.year, window_end.month, window_end.day, tzinfo=timezone.utc) + timedelta(days=1)
 
+    key = series_key(db_session)
     rows = (
         db_session.query(SeriesSample.recorded_at, SeriesSample.value)
-        .join(DataSource, SeriesSample.data_source_id == DataSource.id)
+        .join(DataSource, key.of_source())
         .filter(
             DataSource.user_id == user_id,
-            SeriesSample.series_type_definition_id == series_id,
+            key.type_id == series_id,
             SeriesSample.recorded_at >= start_dt,
             SeriesSample.recorded_at < end_dt,
             SeriesSample.value >= 1,

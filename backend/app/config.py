@@ -177,9 +177,12 @@ class Settings(BaseSettings):
     score_backfill_days: int = 30  # How far back the extension's missing-score queries look
 
     # Fills the short ids of samples stored before they existed, which rewrites every row of series_sample.
-    # Nothing reads them yet. Off by default in this fork: production holds 1.6 billion samples, so the rewrite
-    # is started on its own, watched, and not by a release.
+    # Off by default in this fork: production holds about 2.4 billion samples, so the rewrite is started on its own,
+    # watched, and not by a release. The short key index follows it by itself.
     series_short_ids_rewrite_enabled: bool = False
+    # Checks every sample and then drops the old key columns of series_sample, once the short key index is ready.
+    # Off by default in this fork: undoing the drop rewrites the whole table and blocks it meanwhile.
+    series_long_key_drop_enabled: bool = False
 
     # SYNC RUN TRACKING
     sync_run_tracking_enabled: bool = True
@@ -319,8 +322,6 @@ class Settings(BaseSettings):
     # License server of the Open Wearables Connect app. Contacted only after an administrator
     # registers the instance in Settings > Mobile app.
     license_server_url: str = "https://licenses.openwearables.io"
-    # Version of the Connect app free plan terms the administrator accepts when registering.
-    connect_app_terms_version: str = "2026-10"
     # Shows Settings > Mobile app in the developer portal: the Connect app registration, the
     # organisation and its legal documents. Off by default; the app's own endpoints answer either way.
     mobile_app_enabled: bool = False

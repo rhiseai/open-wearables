@@ -13,6 +13,7 @@ from .archival_task import roll_up_queued_days, run_daily_archival
 from .backfill_data_type_coverage_task import backfill_data_type_coverage
 from .close_stale_sync_runs_task import close_stale_sync_runs
 from .delete_user_webhook_payloads_task import delete_user_webhook_payloads
+from .drop_series_long_key_task import drop_series_long_key
 from .emit_webhook_event_task import emit_webhook_event
 from .extension_events_task import dispatch_extension_events
 from .finalize_stale_sleep_task import finalize_stale_sleeps
@@ -73,6 +74,7 @@ __all__ = [
     "repair_condensed_series",
     "rewrite_series_short_ids",
     "index_series_short_key",
+    "drop_series_long_key",
     "close_stale_sync_runs",
     "finalize_stale_sleeps",
     "process_sdk_sleep",
