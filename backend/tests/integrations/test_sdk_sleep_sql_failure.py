@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.config import settings
 from app.integrations.celery.tasks import process_sdk_upload_task as sdk_module
 from app.models import DataSource, EventRecord, SeriesSample, SleepDetails, User, UserConnection
+from app.repositories.series_key import SeriesKey
 from app.schemas.enums import ProviderName
 from app.schemas.sync_status import SyncStage, SyncStatus
 from app.services.sdk.sleep_service import load_source_sleep_states
@@ -210,7 +211,7 @@ def _sdk(seed: SleepScenario, batch_id: str) -> dict[str, Any]:
 def _sample_count(db: Session, seed: SleepScenario) -> int:
     return (
         db.query(SeriesSample)
-        .join(DataSource)
+        .join(DataSource, SeriesKey.SHORT.of_source())
         .filter(DataSource.user_id == seed.user_id, SeriesSample.recorded_at == seed.start + timedelta(hours=15))
         .count()
     )
@@ -237,14 +238,14 @@ def _assert_complete(session_factory: SessionFactory, seed: SleepScenario) -> No
         assert other.end_datetime == seed.other_end
         assert other.sleep_detail.sleep_total_duration_minutes == 120
         assert _sample_count(db, seed) == 1
-        sample = db.scalar(
-            select(SeriesSample)
-            .join(DataSource)
+        sample = db.execute(
+            select(SeriesSample.value, DataSource.id.label("data_source_id"))
+            .join(DataSource, SeriesKey.SHORT.of_source())
             .where(
                 DataSource.user_id == seed.user_id,
                 SeriesSample.recorded_at == seed.start + timedelta(hours=15),
             )
-        )
+        ).one_or_none()
         assert sample is not None
         assert sample.value == 60
         assert sample.data_source_id == canonical.data_source_id

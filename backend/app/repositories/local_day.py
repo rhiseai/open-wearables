@@ -77,10 +77,10 @@ def local_day_sql(alias: str, timezone: str, instant: str = "recorded_at") -> st
     return f"({local_clock_sql(alias, timezone, instant)})::date"
 
 
-def sample_day_sql(alias: str = "series_sample", timezone: str | None = None) -> str:
-    """The local day of a series_sample row. Without ``timezone`` the user's is looked up per row through the row's
-    data source: pass ``source_timezone_sql(":source_id")`` wherever the statement reads one source."""
-    return local_day_sql(alias, timezone or source_timezone_sql(f"{alias}.data_source_id"))
+def sample_day_sql(alias: str, timezone: str) -> str:
+    """The local day of a series_sample row. Pass ``source_timezone_sql(":source_id")`` wherever the statement reads
+    one source: Postgres then reads the timezone once."""
+    return local_day_sql(alias, timezone)
 
 
 def offset_text_sql(interval: str) -> str:
@@ -98,12 +98,6 @@ def offset_at_sql(at: str, timezone: str) -> str:
 def zone_offset_sql(alias: str, timezone: str, instant: str = "recorded_at") -> str:
     """The offset the rule places a row by: its own, else its user's timezone's at ``{alias}.{instant}``."""
     return f"coalesce({alias}.zone_offset, {offset_at_sql(f'{alias}.{instant}', timezone)})"
-
-
-def every_series_type_sql(alias: str = "series_sample") -> str:
-    """Every series type, spelled out: with it the (source, type, time) index bounds a source's time range on
-    PostgreSQL 17, which cannot skip over the type and would otherwise read the source's whole history."""
-    return f"{alias}.series_type_definition_id = ANY(ARRAY(SELECT id FROM series_type_definition))"
 
 
 # --- SQLAlchemy expressions ------------------------------------------------------------------------------------------

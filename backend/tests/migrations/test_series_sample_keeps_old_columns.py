@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from tests.factories import DataSourceFactory
 from tests.utils.migrations import load_migration
+from tests.utils.series_table import drop_migration
 
 MIGRATIONS = (
     "2026_12_02_1200-bad2e0ed50a3_series_sample_drop_id.py",
@@ -20,6 +21,8 @@ def test_the_release_before_and_this_one_both_write_samples_on_the_upgraded_tabl
     """Both run while a deploy rolls out: the older one names the old columns, this one leaves them out."""
     source = DataSourceFactory()
     db.flush()
+    with Operations.context(MigrationContext.configure(connection=db.connection())):
+        drop_migration.downgrade()  # both releases are older than the drop of the long key
     db.execute(
         text("""
             ALTER TABLE series_sample

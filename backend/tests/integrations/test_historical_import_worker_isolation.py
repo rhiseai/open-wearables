@@ -27,6 +27,7 @@ from app.integrations.celery.tasks import process_sdk_upload_task
 from app.main import api, celery_app
 from app.models import ApiKey, DataSource, ProviderPriority, SeriesSample, User, UserConnection
 from app.repositories.provider_priority_repository import ProviderPriorityRepository
+from app.repositories.series_key import SeriesKey
 from app.schemas.enums import ProviderName
 from app.services.api_key_service import api_key_service
 from tests.integrations.test_auth_during_wearable_imports import _apple_records
@@ -314,7 +315,7 @@ def test_historical_backlog_leaves_live_sdk_worker_available(engine: Engine, mon
         with sessions() as db:
             counts = db.execute(
                 select(DataSource.provider, func.count(SeriesSample.recorded_at))
-                .join(SeriesSample, SeriesSample.data_source_id == DataSource.id)
+                .join(SeriesSample, SeriesKey.SHORT.of_source())
                 .where(DataSource.user_id == user_id)
                 .group_by(DataSource.provider)
             ).all()
