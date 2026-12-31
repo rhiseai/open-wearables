@@ -1,5 +1,18 @@
 # Staging deployment
 
+## Who can reach it
+
+`ow-staging.getlucie.ai` answers the team through Cloudflare One, Lucie's staging
+API and this host itself. Everyone else gets 503, except on vendor webhooks and
+the OAuth return pages. The rule is the `outsiders` router on the `traefik`
+service in `deploy/docker-compose.yml`. A new vendor whose webhook path differs
+from `/api/v1/providers/<name>/webhooks` has to be added there.
+
+A teammate needs the Cloudflare One client on, on phones too: the health sync
+posts straight to this host. In Cloudflare, the hostname route
+`ow-staging.getlucie.ai` sends it to the tunnel `lucie-staging-access`. The
+client set-up is in `infra/docs/staging-access.md` of `rhiseai/lucie`.
+
 ## Historical workers
 
 The Compose stack runs one `celery-history` container with two threads, separate
