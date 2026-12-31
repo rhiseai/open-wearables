@@ -36,6 +36,8 @@ services:
     image: traefik:v3.7.23
     container_name: traefik
     restart: unless-stopped
+    depends_on:
+      - restricted-page
     command:
       - "--providers.docker=true"
       - "--providers.docker.exposedbydefault=false"
@@ -80,6 +82,29 @@ services:
       - "traefik.http.routers.outsiders.middlewares=refuse"
       - "traefik.http.middlewares.refuse.ipallowlist.sourcerange=255.255.255.255/32"
       - "traefik.http.middlewares.refuse.ipallowlist.rejectstatuscode=503"
+
+  # ---------------------------------------------------------------------------
+  # The page outsiders get, the same as on every closed Lucie address
+  # ---------------------------------------------------------------------------
+  # Its router has the rule of ``outsiders`` and outranks it. While this container
+  # is away, ``outsiders`` refuses the same callers without the page, so staging
+  # never opens. deploy.sh starts it with traefik.
+  restricted-page:
+    # nginx 1.29, the digest Tolgee's gate runs in rhiseai/lucie.
+    image: public.ecr.aws/nginx/nginx@sha256:72c9b856fee09b02f9e5ee29ab2b55ae9a3c3b59cf094baef1d05f5914d8cb17
+    container_name: restricted-page
+    restart: unless-stopped
+    volumes:
+      - ./staging/restricted-page:/etc/nginx/conf.d:ro
+    networks:
+      - ow-network
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.restricted-page.rule=Host(`${OW_DOMAIN}`) && !ClientIP(`51.72.104.186/32`) && !ClientIP(`51.72.12.135/32`) && !ClientIP(`172.16.0.0/12`) && !PathRegexp(`^/api/v1/((providers/[a-z_]+|oura|garmin)/webhooks(/|$$)|oauth/([a-z_]+/callback|success|error)$$)`)"
+      - "traefik.http.routers.restricted-page.priority=10001"
+      - "traefik.http.routers.restricted-page.entrypoints=websecure"
+      - "traefik.http.routers.restricted-page.tls.certresolver=letsencrypt"
+      - "traefik.http.services.restricted-page.loadbalancer.server.port=80"
 
   # ---------------------------------------------------------------------------
   # Postgres (self-hosted for staging; prod will move to RDS later)

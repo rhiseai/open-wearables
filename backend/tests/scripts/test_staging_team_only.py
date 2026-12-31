@@ -60,3 +60,17 @@ def test_the_refusal_outranks_the_app_routes_and_lives_on_the_proxy() -> None:
     assert LABELS["traefik.http.middlewares.refuse.ipallowlist.sourcerange"] == "255.255.255.255/32"
     for service in ("app", "frontend"):
         assert not any("outsiders" in label or "refuse" in label for label in SERVICES[service]["labels"])
+
+
+def test_the_page_takes_the_same_callers_and_the_bare_refusal_stays_behind_it() -> None:
+    page = dict(label.split("=", 1) for label in SERVICES["restricted-page"]["labels"])
+    assert page["traefik.http.routers.restricted-page.rule"].replace("$$", "$") == RULE
+    priority = int(page["traefik.http.routers.restricted-page.priority"])
+    assert priority > int(LABELS["traefik.http.routers.outsiders.priority"])
+    assert "restricted-page" in SERVICES["traefik"]["depends_on"]
+
+
+def test_the_page_says_nothing_about_who_may_enter() -> None:
+    html = (REPO / "deploy/staging/restricted-page/access-restricted.html").read_text()
+    text = re.sub(r"<style>.*?</style>|<[^>]+>", " ", html, flags=re.S)
+    assert set(text.split()) == {"Access", "restricted"}
