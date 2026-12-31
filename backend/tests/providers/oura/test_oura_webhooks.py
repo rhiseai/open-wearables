@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 from app.schemas.providers.oura import OuraWebhookNotification
 from app.services.providers.factory import ProviderFactory
-from app.services.providers.oura.webhook_handler import OuraWebhookHandler
+from app.services.providers.oura.webhook_handler import SUPPORTED_DATA_TYPES, OuraWebhookHandler
+from app.services.providers.oura.webhook_service import OURA_WEBHOOK_DATA_TYPES
 from app.utils.exceptions import ProviderAuthRejectedError, ProviderError
 from tests.factories import UserConnectionFactory
 
@@ -115,6 +116,16 @@ class TestOuraWebhookDispatch:
         # must NOT be treated as a sleep session
         data_247.normalize_sleeps.assert_not_called()
         data_247.save_sleep_data.assert_not_called()
+
+    def test_daily_stress_routes_to_stress_path(self) -> None:
+        handler, data_247 = self._handler()
+        handler._dispatch_data_type(MagicMock(), self._notif("daily_stress"), uuid4(), "trace-1")
+        assert data_247._make_api_request.call_args.args[2] == "/v2/usercollection/daily_stress/obj-1"
+        data_247.normalize_daily_stress.assert_called_once()
+        data_247.save_daily_stress.assert_called_once()
+
+    def test_every_subscribed_type_is_handled(self) -> None:
+        assert set(OURA_WEBHOOK_DATA_TYPES) == set(SUPPORTED_DATA_TYPES)
 
     def test_sleep_session_routes_to_session_path(self) -> None:
         handler, data_247 = self._handler()

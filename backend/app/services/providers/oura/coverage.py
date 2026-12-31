@@ -74,5 +74,6 @@ HEALTH_SCORES: frozenset[HealthScoreCategory] = frozenset(
         HealthScoreCategory.ACTIVITY,
         HealthScoreCategory.READINESS,
         HealthScoreCategory.SLEEP,
+        HealthScoreCategory.STRESS,
     }
 )

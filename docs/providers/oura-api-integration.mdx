@@ -28,6 +28,7 @@ Oura provides access to sleep, readiness, activity, heart rate, and workout data
 | Activity (daily activity score) | Yes |
 | Heart rate (24/7) | Yes |
 | SpO2 / breathing disturbance | Yes |
+| Daytime stress (time in high stress and high recovery) | Yes |
 | VO2 max | Yes |
 | Cardiovascular age | Yes |
 | Workouts / Activities | Yes |
@@ -36,7 +37,7 @@ Oura provides access to sleep, readiness, activity, heart rate, and workout data
 
 | Method | Description |
 |--------|-------------|
-| **Webhooks (push)** - *recommended* | Oura notifies Open Wearables in real time when sleep, readiness, activity, SpO2, or workout data is created or updated. Subscriptions are app-level and are registered automatically when you switch Oura to webhook live-sync mode. |
+| **Webhooks (push)** - *recommended* | Oura notifies Open Wearables in real time when sleep, readiness, activity, stress, SpO2, or workout data is created or updated. Subscriptions are app-level and are registered automatically when you switch Oura to webhook live-sync mode. |
 | **Polling (pull)** | Open Wearables periodically fetches daily metrics via the Oura API v2 (default: every hour via Celery Beat) |
 
 <Tip>
