@@ -147,9 +147,14 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
         stmt = insert(HealthScore).values([daily_scores[key].model_dump() for key in sorted(daily_scores)])
         stmt = stmt.on_conflict_do_update(
             constraint="uq_health_score_user_provider_source_category_time",
-            set_={"value": stmt.excluded.value, "components": stmt.excluded.components},
+            set_={
+                "value": stmt.excluded.value,
+                "qualifier": stmt.excluded.qualifier,
+                "components": stmt.excluded.components,
+            },
             where=or_(
                 HealthScore.value.is_distinct_from(stmt.excluded.value),
+                HealthScore.qualifier.is_distinct_from(stmt.excluded.qualifier),
                 HealthScore.components.is_distinct_from(stmt.excluded.components),
             ),
         ).returning(HealthScore, literal_column("xmax = 0").label("is_inserted"))

@@ -218,6 +218,21 @@ class OuraDailySleepJSON(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Daily Stress
+# ---------------------------------------------------------------------------
+
+
+class OuraDailyStressJSON(BaseModel):
+    """Daytime stress of one day from Oura API v2 /usercollection/daily_stress."""
+
+    id: str
+    day: str | None = None  # YYYY-MM-DD
+    stress_high: int | None = None  # seconds in the high stress zone
+    recovery_high: int | None = None  # seconds in the high recovery zone
+    day_summary: str | None = None  # restored, normal or stressful
+
+
+# ---------------------------------------------------------------------------
 # Personal Info
 # ---------------------------------------------------------------------------
 

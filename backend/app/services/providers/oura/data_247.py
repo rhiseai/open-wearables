@@ -30,6 +30,7 @@ from app.schemas.providers.oura import (
     OuraDailyActivityJSON,
     OuraDailyReadinessJSON,
     OuraDailySleepJSON,
+    OuraDailyStressJSON,
     OuraSleepJSON,
 )
 from app.schemas.providers.oura.imports import OuraIntervalData, OuraMetJSON, OuraPersonalInfoJSON
@@ -1063,6 +1064,65 @@ class Oura247Data(Base247DataTemplate):
         return counts
 
     # -------------------------------------------------------------------------
+    # Daily Stress - /v2/usercollection/daily_stress
+    # -------------------------------------------------------------------------
+
+    def get_daily_stress_data(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> list[dict[str, Any]]:
+        """Fetch daily stress from Oura API."""
+        params = {
+            "start_date": start_time.strftime("%Y-%m-%d"),
+            "end_date": end_time.strftime("%Y-%m-%dT23:59:59"),
+        }
+        return self._paginate(db, user_id, "/v2/usercollection/daily_stress", params)
+
+    def normalize_daily_stress(
+        self,
+        raw_items: list[dict[str, Any]],
+        user_id: UUID,
+    ) -> list[HealthScoreCreate]:
+        """Normalize Oura daily stress to HealthScoreCreate.
+
+        Oura gives time in two zones and a word for the day, no score, so ``value`` stays empty.
+        """
+        scores: list[HealthScoreCreate] = []
+        for item in raw_items:
+            stress = OuraDailyStressJSON(**item)
+            seconds = {"stress_high_seconds": stress.stress_high, "recovery_high_seconds": stress.recovery_high}
+            components = {name: ScoreComponent(value=value) for name, value in seconds.items() if value is not None}
+            # A day Oura has not measured yet comes with neither zone.
+            if not components or not stress.day:
+                continue
+            try:
+                recorded_at = datetime.strptime(stress.day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            scores.append(
+                HealthScoreCreate(
+                    id=uuid4(),
+                    user_id=user_id,
+                    category=HealthScoreCategory.STRESS,
+                    qualifier=stress.day_summary,
+                    provider=ProviderName.OURA,
+                    recorded_at=recorded_at,
+                    components=components,
+                )
+            )
+        return scores
+
+    def save_daily_stress(self, db: DbSession, normalized: list[HealthScoreCreate]) -> WriteCounts:
+        """Save daily stress, replacing a day Oura has measured further since."""
+        counts, _ = health_score_service.bulk_upsert_provider_daily_scores(db, normalized)
+        if normalized:
+            db.commit()
+        return counts
+
+    # -------------------------------------------------------------------------
     # Daily SpO2 Data
     # -------------------------------------------------------------------------
 
@@ -1449,6 +1509,10 @@ class Oura247Data(Base247DataTemplate):
                 self.normalize_daily_sleep_scores(
                     self.get_daily_sleep_score_data(db, user_id, start_time, end_time), user_id
                 ),
+            ),
+            "stress": lambda: self.save_daily_stress(
+                db,
+                self.normalize_daily_stress(self.get_daily_stress_data(db, user_id, start_time, end_time), user_id),
             ),
             "spo2": lambda: self.save_spo2_data(db, user_id, self.get_spo2_data(db, user_id, start_time, end_time)),
             "heart_rate": lambda: save_heart_rate(self.get_heart_rate_data(db, user_id, start_time, end_time)),

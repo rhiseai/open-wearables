@@ -31,7 +31,8 @@ Fan-out
 
 Supported data types
 ---------------------
-  workout / daily_sleep / sleep / daily_readiness / daily_activity / daily_spo2
+  workout / daily_sleep / sleep / daily_readiness / daily_activity / daily_spo2 /
+  daily_stress / daily_cardiovascular_age / vo2_max
 
 See: https://cloud.ouraring.com/v2/docs#tag/Webhook-Subscription-Routes
 """
@@ -75,6 +76,7 @@ SUPPORTED_DATA_TYPES = [
     "daily_readiness",
     "daily_activity",
     "daily_spo2",
+    "daily_stress",
     "daily_cardiovascular_age",
     "vo2_max",
 ]
@@ -470,6 +472,8 @@ class OuraWebhookHandler(BaseWebhookHandler):
                 )
             case "daily_spo2":
                 return self.data_247.save_spo2_data(db, user_id, docs, log_ctx)
+            case "daily_stress":
+                return self.data_247.save_daily_stress(db, self.data_247.normalize_daily_stress(docs, user_id))
             case "daily_cardiovascular_age":
                 return self.data_247.save_cardiovascular_age_data(
                     db, user_id, self.data_247.normalize_cardiovascular_age_samples(docs, user_id), log_ctx
