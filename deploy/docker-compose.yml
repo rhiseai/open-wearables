@@ -66,6 +66,20 @@ services:
       - "traefik.http.middlewares.security-headers.headers.contentTypeNosniff=true"
       - "traefik.http.middlewares.security-headers.headers.frameDeny=true"
       - "traefik.http.middlewares.security-headers.headers.contentSecurityPolicy=frame-ancestors 'none'"
+      # Staging answers only the team and Lucie (RHISE-11120). This router outranks
+      # ow-api and ow-dashboard, takes every other caller and refuses it with 503.
+      # Admitted: the Cloudflare One access host, Lucie staging's NAT, and this
+      # host's own calls (restrict-lucie-webhooks.sh), which arrive from Docker's
+      # gateway. Left open: vendor webhooks, and the OAuth return pages a browser
+      # opens after a vendor's sign-in.
+      - "traefik.http.routers.outsiders.rule=Host(`${OW_DOMAIN}`) && !ClientIP(`51.72.104.186/32`) && !ClientIP(`51.72.12.135/32`) && !ClientIP(`172.16.0.0/12`) && !PathRegexp(`^/api/v1/((providers/[a-z_]+|oura|garmin)/webhooks(/|$$)|oauth/([a-z_]+/callback|success|error)$$)`)"
+      - "traefik.http.routers.outsiders.priority=10000"
+      - "traefik.http.routers.outsiders.entrypoints=websecure"
+      - "traefik.http.routers.outsiders.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.outsiders.service=noop@internal"
+      - "traefik.http.routers.outsiders.middlewares=refuse"
+      - "traefik.http.middlewares.refuse.ipallowlist.sourcerange=255.255.255.255/32"
+      - "traefik.http.middlewares.refuse.ipallowlist.rejectstatuscode=503"
 
   # ---------------------------------------------------------------------------
   # Postgres (self-hosted for staging; prod will move to RDS later)
