@@ -6,7 +6,9 @@
 API and this host itself. Everyone else gets 503, except on vendor webhooks and
 the OAuth return pages. The rule is the `outsiders` router on the `traefik`
 service in `deploy/docker-compose.yml`. A new vendor whose webhook path differs
-from `/api/v1/providers/<name>/webhooks` has to be added there.
+from `/api/v1/providers/<name>/webhooks` has to be added there and to the same
+rule on `restricted-page`, which answers with the page every closed Lucie address
+shows.
 
 A teammate needs the Cloudflare One client on, on phones too: the health sync
 posts straight to this host. In Cloudflare, the hostname route
