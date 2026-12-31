@@ -1077,7 +1077,7 @@ class Oura247Data(Base247DataTemplate):
         """Fetch daily stress from Oura API."""
         params = {
             "start_date": start_time.strftime("%Y-%m-%d"),
-            "end_date": end_time.strftime("%Y-%m-%d"),
+            "end_date": end_time.strftime("%Y-%m-%dT23:59:59"),
         }
         return self._paginate(db, user_id, "/v2/usercollection/daily_stress", params)
 

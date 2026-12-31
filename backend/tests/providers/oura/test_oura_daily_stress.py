@@ -84,7 +84,7 @@ def test_history_import_stores_every_day(db: Session, strategy: OuraStrategy) ->
             return {"data": [_stress(900, 600), _stress(1200, 300, day="2026-10-23")]}
         return {"data": []}
 
-    with patch.object(strategy.data_247, "_make_api_request", side_effect=response):
+    with patch.object(strategy.data_247, "_make_api_request", side_effect=response) as fetch:
         result = strategy.data_247.load_and_save_all(
             db,
             user.id,
@@ -94,3 +94,6 @@ def test_history_import_stores_every_day(db: Session, strategy: OuraStrategy) ->
 
     assert result.failures == {}
     assert db.query(HealthScore).filter_by(user_id=user.id, category=HealthScoreCategory.STRESS).count() == 2
+    (call,) = [call for call in fetch.call_args_list if call.args[2].endswith("daily_stress")]
+    # A bare end date is that day's midnight to Oura: the window's last day would be left out.
+    assert call.kwargs["params"] == {"start_date": "2026-10-22", "end_date": "2026-10-24T23:59:59"}
